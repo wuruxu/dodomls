@@ -1,0 +1,21 @@
+syntax = "proto3";
+package dodomls.v1;
+
+// MLS objects remain RFC 9420 TLS-encoded opaque bytes.
+message MlsEnvelope {
+  uint32 schema_version = 1;
+  bytes request_id = 2;
+  bytes conversation_id = 3;
+  uint64 epoch = 4;
+  bytes client_message_id = 5;
+  bytes mls_message = 6;
+}
+
+message ChatContent {
+  uint32 schema_version = 1;
+  bytes client_message_id = 2;
+  int64 client_time_ms = 3;
+  oneof body { TextMessage text = 10; }
+}
+
+message TextMessage { string text = 1; }

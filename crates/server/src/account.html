@@ -1,0 +1,6 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>DodoMLS 创建账号</title>
+<style>body{font:16px system-ui;max-width:720px;margin:64px auto;padding:0 20px;color:#18212f}button{padding:12px 20px;font-size:16px}code{display:block;padding:18px;background:#f2f4f7;word-break:break-all;margin:20px 0}.warning{color:#9b2c2c}</style></head>
+<body><h1>创建 DodoMLS 账号</h1><p class="warning">账号 UUID 等同于主密码。任何获得它的人都可以登录你的账号；遗失后无法恢复。</p>
+<button id="create">生成账号</button><section id="result" hidden><h2>账号 UUID</h2><div id="qr"></div><code id="uuid"></code><button id="copy">复制</button><p>请立即保存到安全位置。服务器不会再次显示它。</p></section>
+<script>const b=document.querySelector('#create'),r=document.querySelector('#result'),u=document.querySelector('#uuid'),q=document.querySelector('#qr');b.onclick=async()=>{b.disabled=true;try{const x=await fetch('/v1/accounts',{method:'POST'});if(!x.ok)throw Error('创建失败');const j=await x.json();u.textContent=j.account_uuid;q.innerHTML=j.qr_svg;r.hidden=false;b.remove()}catch(e){alert(e.message);b.disabled=false}};document.querySelector('#copy').onclick=()=>navigator.clipboard.writeText(u.textContent);</script></body></html>

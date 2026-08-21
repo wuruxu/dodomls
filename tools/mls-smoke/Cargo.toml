@@ -1,0 +1,13 @@
+[package]
+name = "dodomls-mls-smoke"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+openmls.workspace = true
+openmls_basic_credential.workspace = true
+openmls_rust_crypto.workspace = true
+tls_codec.workspace = true
+
