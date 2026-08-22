@@ -28,6 +28,7 @@ use openmls::prelude::*;
 use openmls_rust_crypto::OpenMlsRustCrypto;
 use qrcode::{QrCode, render::svg};
 use rand::{RngCore, rngs::OsRng};
+use serde::Serialize;
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use sqlx::{Row, SqlitePool};
@@ -49,7 +50,7 @@ use tower_http::{
 };
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 type HmacSha256 = Hmac<Sha256>;
 type HmacSha1 = Hmac<Sha1>;
@@ -78,13 +79,19 @@ struct Config {
     trusted_proxy_ips: Vec<IpAddr>,
     #[arg(long, env = "ATTACHMENT_DIR", default_value = "dodomls-media")]
     attachment_dir: PathBuf,
+    #[arg(long, env = "LIVEKIT_URL")]
+    livekit_url: Option<String>,
+    #[arg(long, env = "LIVEKIT_API_KEY")]
+    livekit_api_key: Option<String>,
+    #[arg(long, env = "LIVEKIT_API_SECRET")]
+    livekit_api_secret: Option<String>,
 }
 
 #[derive(Clone)]
 struct AppState {
     pool: SqlitePool,
     account_pepper: Arc<[u8]>,
-    notifications: broadcast::Sender<i64>,
+    notifications: broadcast::Sender<ServerNotification>,
     mls_provider: Arc<OpenMlsRustCrypto>,
     rate_limiter: Arc<RateLimiter>,
     metrics: Arc<Metrics>,
@@ -92,6 +99,110 @@ struct AppState {
     trusted_proxy_ips: Arc<HashSet<IpAddr>>,
     totp_encryption_key: Arc<[u8; 32]>,
     attachment_dir: Arc<PathBuf>,
+    sfu: Option<Arc<SfuConfig>>,
+    fault_injection: Option<FaultInjection>,
+}
+
+#[derive(Clone, Copy)]
+enum ServerNotification {
+    Events(i64),
+    CallsChanged,
+}
+
+struct SfuConfig {
+    url: String,
+    api_key: String,
+    api_secret: Zeroizing<String>,
+}
+
+const SFRAME_EXPORTER_LABEL: &str = "SFrame 1.0 Base Key";
+const SFRAME_EXPORTER_LENGTH: usize = 16;
+const SFRAME_EPOCH_BITS: u8 = 16;
+const SFRAME_SENDER_BITS: u8 = 12;
+const SFU_TOKEN_SECONDS: i64 = 300;
+
+#[derive(Serialize)]
+struct LiveKitClaims<'a> {
+    iss: &'a str,
+    sub: &'a str,
+    name: &'a str,
+    metadata: String,
+    nbf: i64,
+    exp: i64,
+    video: LiveKitVideoGrant<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LiveKitVideoGrant<'a> {
+    room_join: bool,
+    room: &'a str,
+    can_publish: bool,
+    can_subscribe: bool,
+    can_publish_data: bool,
+}
+
+#[derive(Clone)]
+struct FaultInjection {
+    point: Arc<str>,
+}
+
+#[cfg(feature = "fault-injection")]
+const FAULT_POINTS: &[&str] = &[
+    "commit.after_event",
+    "commit.after_acl",
+    "commit.after_welcomes",
+    "commit.after_commit",
+    "attachment.complete.after_update",
+    "attachment.complete.after_commit",
+];
+
+impl FaultInjection {
+    #[cfg(feature = "fault-injection")]
+    fn from_environment() -> anyhow::Result<Option<Self>> {
+        let Some(point) = std::env::var_os("DODOMLS_FAULT_CRASH_AT") else {
+            return Ok(None);
+        };
+        let point = point
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("DODOMLS_FAULT_CRASH_AT must be UTF-8"))?;
+        if point.is_empty() {
+            return Ok(None);
+        }
+        anyhow::ensure!(
+            FAULT_POINTS.contains(&point.as_str()),
+            "unknown DODOMLS_FAULT_CRASH_AT value"
+        );
+        Ok(Some(Self {
+            point: point.into(),
+        }))
+    }
+}
+
+fn inject_fault(state: &AppState, point: &'static str) -> AppResult<()> {
+    let Some(_injection) = state
+        .fault_injection
+        .as_ref()
+        .filter(|injection| injection.point.as_ref() == point)
+    else {
+        return Ok(());
+    };
+    #[cfg(all(test, not(feature = "fault-injection")))]
+    {
+        Err(AppError::Internal(anyhow::anyhow!(
+            "injected crash at {point}"
+        )))
+    }
+    #[cfg(feature = "fault-injection")]
+    {
+        tracing::error!(fault_point = point, "terminating at injected crash point");
+        std::process::abort();
+    }
+    #[cfg(not(any(test, feature = "fault-injection")))]
+    {
+        let _ = _injection;
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -204,6 +315,32 @@ async fn main() -> anyhow::Result<()> {
         .context("TOTP_ENCRYPTION_KEY must be base64")?
         .try_into()
         .map_err(|_| anyhow::anyhow!("TOTP_ENCRYPTION_KEY must decode to exactly 32 bytes"))?;
+    let sfu = match (
+        config.livekit_url,
+        config.livekit_api_key,
+        config.livekit_api_secret,
+    ) {
+        (None, None, None) => None,
+        (Some(url), Some(api_key), Some(api_secret)) => {
+            anyhow::ensure!(
+                url.starts_with("wss://") || url.starts_with("ws://"),
+                "LIVEKIT_URL must use wss:// or ws://"
+            );
+            anyhow::ensure!(!api_key.is_empty(), "LIVEKIT_API_KEY must not be empty");
+            anyhow::ensure!(
+                api_secret.len() >= 32,
+                "LIVEKIT_API_SECRET must contain at least 32 bytes"
+            );
+            Some(Arc::new(SfuConfig {
+                url,
+                api_key,
+                api_secret: Zeroizing::new(api_secret),
+            }))
+        }
+        _ => anyhow::bail!(
+            "LIVEKIT_URL, LIVEKIT_API_KEY and LIVEKIT_API_SECRET must be configured together"
+        ),
+    };
     let pool = dodomls_storage::connect(&config.database_url).await?;
     let (notifications, _) = broadcast::channel(1024);
     let state = AppState {
@@ -217,6 +354,11 @@ async fn main() -> anyhow::Result<()> {
         trusted_proxy_ips: Arc::new(config.trusted_proxy_ips.into_iter().collect()),
         totp_encryption_key: Arc::new(totp_encryption_key),
         attachment_dir: Arc::new(config.attachment_dir),
+        sfu,
+        #[cfg(feature = "fault-injection")]
+        fault_injection: FaultInjection::from_environment()?,
+        #[cfg(not(feature = "fault-injection"))]
+        fault_injection: None,
     };
     let cleanup_pool = state.pool.clone();
     let cleanup_metrics = state.metrics.clone();
@@ -333,6 +475,13 @@ fn router(state: AppState, ip_rate_limit_per_minute: u64) -> Router {
         )
         .route("/v1/conversations/{id}/commits", post(submit_commit))
         .route("/v1/conversations/{id}/messages", post(submit_message))
+        .route(
+            "/v1/conversations/{id}/calls",
+            get(active_group_call).post(start_group_call),
+        )
+        .route("/v1/calls/{id}/join", post(join_group_call))
+        .route("/v1/calls/{id}/leave", post(leave_group_call))
+        .route("/v1/calls/{id}/end", post(end_group_call))
         .route("/v1/welcomes", get(list_welcomes))
         .route("/v1/welcomes/{id}/ack", post(ack_welcome))
         .route("/v1/events", get(list_events))
@@ -1696,7 +1845,7 @@ async fn revoke_device(
         Some(&device_id),
         "success",
     );
-    let _ = state.notifications.send(0);
+    let _ = state.notifications.send(ServerNotification::Events(0));
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1839,9 +1988,23 @@ async fn run_maintenance(
 }
 
 async fn cleanup_expired_attachments(pool: &SqlitePool, root: &FilePath) -> anyhow::Result<u64> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    sqlx::query("DELETE FROM backup_leases WHERE expires_at<=?")
+        .bind(now())
+        .execute(&mut *tx)
+        .await?;
+    let active_lease: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM backup_leases WHERE expires_at>?")
+            .bind(now())
+            .fetch_one(&mut *tx)
+            .await?;
+    if active_lease > 0 {
+        tx.commit().await?;
+        return Ok(0);
+    }
     let expired: Vec<String> = sqlx::query_scalar("SELECT id FROM attachments WHERE expires_at<=?")
         .bind(now())
-        .fetch_all(pool)
+        .fetch_all(&mut *tx)
         .await?;
     let mut removed = 0_u64;
     for attachment_id in expired {
@@ -1854,10 +2017,11 @@ async fn cleanup_expired_attachments(pool: &SqlitePool, root: &FilePath) -> anyh
         removed += sqlx::query("DELETE FROM attachments WHERE id=? AND expires_at<=?")
             .bind(&attachment_id)
             .bind(now())
-            .execute(pool)
+            .execute(&mut *tx)
             .await?
             .rows_affected();
     }
+    tx.commit().await?;
     Ok(removed)
 }
 
@@ -1902,6 +2066,18 @@ async fn metrics(State(state): State<AppState>) -> AppResult<Response> {
     .fetch_one(&state.pool)
     .await
     .map_err(internal)?;
+    let active_group_calls: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM group_calls WHERE state='active'")
+            .fetch_one(&state.pool)
+            .await
+            .map_err(internal)?;
+    let active_call_credentials: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM group_call_credentials WHERE left_at IS NULL AND token_expires_at>?",
+    )
+    .bind(now())
+    .fetch_one(&state.pool)
+    .await
+    .map_err(internal)?;
     let database_bytes: i64 = sqlx::query_scalar::<_, i64>("PRAGMA page_count")
         .fetch_one(&state.pool)
         .await
@@ -1940,6 +2116,8 @@ async fn metrics(State(state): State<AppState>) -> AppResult<Response> {
             "dodomls_pending_device_lifecycle_jobs {}\n",
             "dodomls_attachment_objects {}\n",
             "dodomls_attachment_ciphertext_bytes {}\n",
+            "dodomls_active_group_calls {}\n",
+            "dodomls_active_group_call_credentials {}\n",
             "dodomls_database_bytes {}\n",
             "dodomls_database_pool_connections {}\n",
             "dodomls_database_pool_idle_connections {}\n"
@@ -1965,6 +2143,8 @@ async fn metrics(State(state): State<AppState>) -> AppResult<Response> {
         pending_lifecycle_jobs,
         attachment_objects,
         attachment_bytes,
+        active_group_calls,
+        active_call_credentials,
         database_bytes,
         state.pool.size(),
         state.pool.num_idle(),
@@ -2656,6 +2836,7 @@ async fn submit_commit(
         .bind(&event_id).bind(&id).bind(group_seq).bind(req.expected_epoch).bind(&auth.device_id).bind(&req.request_id).bind(blob).bind(now())
         .fetch_one(&mut *tx).await.map_err(internal)?;
     let server_seq: i64 = inserted.get("server_seq");
+    inject_fault(&state, "commit.after_event")?;
     for device_id in &delta.remove_device_ids {
         let removed_account_id: String =
             sqlx::query_scalar("SELECT account_id FROM devices WHERE id=?")
@@ -2710,6 +2891,13 @@ async fn submit_commit(
                 .map_err(internal)?;
         }
     }
+    inject_fault(&state, "commit.after_acl")?;
+    sqlx::query("UPDATE group_calls SET mls_epoch=?,key_generation=key_generation+1 WHERE conversation_id=? AND state='active'")
+        .bind(req.expected_epoch + 1).bind(&id).execute(&mut *tx).await.map_err(internal)?;
+    for device_id in &delta.remove_device_ids {
+        sqlx::query("UPDATE group_call_credentials SET left_at=COALESCE(left_at,?) WHERE device_id=? AND call_id IN (SELECT id FROM group_calls WHERE conversation_id=? AND state='active')")
+            .bind(now()).bind(device_id).bind(&id).execute(&mut *tx).await.map_err(internal)?;
+    }
     let committed_packages = sqlx::query(
         "UPDATE key_packages SET state='committed' WHERE intent_id=? AND state='claimed'",
     )
@@ -2726,19 +2914,24 @@ async fn submit_commit(
         sqlx::query("INSERT INTO welcomes(id,target_device_id,conversation_id,event_id,welcome_blob,created_at) VALUES (?,?,?,?,?,?)")
             .bind(Uuid::new_v4().to_string()).bind(target).bind(&id).bind(&event_id).bind(welcome).bind(now()).execute(&mut *tx).await.map_err(internal)?;
     }
+    inject_fault(&state, "commit.after_welcomes")?;
     sqlx::query("UPDATE membership_intents SET state='committed' WHERE id=? AND state='pending'")
         .bind(req.intent_id)
         .execute(&mut *tx)
         .await
         .map_err(internal)?;
     tx.commit().await.map_err(internal)?;
+    inject_fault(&state, "commit.after_commit")?;
     audit(
         "membership.commit_accepted",
         Some(&auth.device_id),
         Some(&id),
         "success",
     );
-    let _ = state.notifications.send(server_seq);
+    let _ = state
+        .notifications
+        .send(ServerNotification::Events(server_seq));
+    let _ = state.notifications.send(ServerNotification::CallsChanged);
     Ok(Json(AcceptedEvent {
         event_id,
         server_seq,
@@ -2799,7 +2992,9 @@ async fn submit_message(
         Some(&id),
         "success",
     );
-    let _ = state.notifications.send(server_seq);
+    let _ = state
+        .notifications
+        .send(ServerNotification::Events(server_seq));
     Ok(Json(AcceptedEvent {
         event_id,
         server_seq,
@@ -2807,6 +3002,306 @@ async fn submit_message(
         epoch: req.epoch,
         duplicate: false,
     }))
+}
+
+#[derive(sqlx::FromRow)]
+struct GroupCallRow {
+    id: String,
+    conversation_id: String,
+    room_name: String,
+    state: String,
+    started_by_device_id: String,
+    mls_epoch: i64,
+    key_generation: i64,
+    created_at: i64,
+    ended_at: Option<i64>,
+}
+
+impl GroupCallRow {
+    fn view(&self) -> GroupCallView {
+        GroupCallView {
+            id: self.id.clone(),
+            conversation_id: self.conversation_id.clone(),
+            state: self.state.clone(),
+            started_by_device_id: self.started_by_device_id.clone(),
+            mls_epoch: self.mls_epoch,
+            key_generation: self.key_generation,
+            created_at: self.created_at,
+            ended_at: self.ended_at,
+        }
+    }
+}
+
+const GROUP_CALL_SELECT: &str = "SELECT id,conversation_id,room_name,state,started_by_device_id,mls_epoch,key_generation,created_at,ended_at FROM group_calls";
+
+fn require_sfu(state: &AppState) -> AppResult<&SfuConfig> {
+    state
+        .sfu
+        .as_deref()
+        .ok_or_else(|| AppError::Conflict("group calling is not configured on this server".into()))
+}
+
+fn livekit_join_token(
+    sfu: &SfuConfig,
+    call: &GroupCallRow,
+    device_id: &str,
+    device_name: &str,
+    expires_at: i64,
+) -> AppResult<String> {
+    let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"HS256","typ":"JWT"}"#);
+    let claims = LiveKitClaims {
+        iss: &sfu.api_key,
+        sub: device_id,
+        name: device_name,
+        metadata: serde_json::to_string(&serde_json::json!({
+            "dodomls_call_id": call.id,
+            "dodomls_conversation_id": call.conversation_id,
+            "dodomls_mls_epoch": call.mls_epoch,
+            "dodomls_key_generation": call.key_generation,
+            "sframe_e2ee": true
+        }))
+        .map_err(internal)?,
+        nbf: now() - 5,
+        exp: expires_at,
+        video: LiveKitVideoGrant {
+            room_join: true,
+            room: &call.room_name,
+            can_publish: true,
+            can_subscribe: true,
+            can_publish_data: false,
+        },
+    };
+    let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).map_err(internal)?);
+    let signing_input = format!("{header}.{payload}");
+    let mut mac = <HmacSha256 as Mac>::new_from_slice(sfu.api_secret.as_bytes())
+        .map_err(|_| AppError::Internal(anyhow::anyhow!("invalid LiveKit API secret")))?;
+    mac.update(signing_input.as_bytes());
+    Ok(format!(
+        "{signing_input}.{}",
+        URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+    ))
+}
+
+async fn start_group_call(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(conversation_id): Path<String>,
+    Json(req): Json<StartGroupCallRequest>,
+) -> AppResult<Json<GroupCallView>> {
+    require_sfu(&state)?;
+    let auth = authenticate(&state, &headers).await?;
+    ensure_delivery_allowed(&state, &auth.device_id).await?;
+    Uuid::parse_str(&req.request_id)
+        .map_err(|_| AppError::Invalid("request_id must be UUID".into()))?;
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(internal)?;
+    if let Some(existing) = sqlx::query_as::<_, GroupCallRow>(&format!(
+        "{GROUP_CALL_SELECT} WHERE started_by_device_id=? AND request_id=?"
+    ))
+    .bind(&auth.device_id)
+    .bind(&req.request_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(internal)?
+    {
+        if existing.conversation_id != conversation_id {
+            return Err(AppError::Conflict(
+                "request_id was already used for another conversation".into(),
+            ));
+        }
+        return Ok(Json(existing.view()));
+    }
+    let row = sqlx::query("SELECT c.kind,c.current_epoch FROM conversations c JOIN conversation_device_intervals i ON i.conversation_id=c.id AND i.device_id=? AND i.left_seq IS NULL WHERE c.id=?")
+        .bind(&auth.device_id).bind(&conversation_id).fetch_optional(&mut *tx).await.map_err(internal)?.ok_or(AppError::Forbidden)?;
+    if row.get::<String, _>("kind") != "group" {
+        return Err(AppError::Invalid(
+            "group calls require a group conversation".into(),
+        ));
+    }
+    if let Some(active) = sqlx::query_as::<_, GroupCallRow>(&format!(
+        "{GROUP_CALL_SELECT} WHERE conversation_id=? AND state='active'"
+    ))
+    .bind(&conversation_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(internal)?
+    {
+        return Ok(Json(active.view()));
+    }
+    let call_id = Uuid::new_v4().to_string();
+    let room_name = format!("dodomls-{call_id}");
+    let created_at = now();
+    let epoch: i64 = row.get("current_epoch");
+    sqlx::query("INSERT INTO group_calls(id,conversation_id,request_id,room_name,state,started_by_device_id,mls_epoch,key_generation,created_at) VALUES (?,?,?,?,'active',?,?,0,?)")
+        .bind(&call_id).bind(&conversation_id).bind(&req.request_id).bind(room_name)
+        .bind(&auth.device_id).bind(epoch).bind(created_at).execute(&mut *tx).await.map_err(internal)?;
+    tx.commit().await.map_err(internal)?;
+    audit(
+        "call.started",
+        Some(&auth.device_id),
+        Some(&call_id),
+        "success",
+    );
+    let _ = state.notifications.send(ServerNotification::CallsChanged);
+    Ok(Json(GroupCallView {
+        id: call_id,
+        conversation_id,
+        state: "active".into(),
+        started_by_device_id: auth.device_id,
+        mls_epoch: epoch,
+        key_generation: 0,
+        created_at,
+        ended_at: None,
+    }))
+}
+
+async fn active_group_call(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(conversation_id): Path<String>,
+) -> AppResult<Json<Option<GroupCallView>>> {
+    let auth = authenticate(&state, &headers).await?;
+    let member: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM conversation_device_intervals WHERE conversation_id=? AND device_id=? AND left_seq IS NULL)")
+        .bind(&conversation_id).bind(&auth.device_id).fetch_one(&state.pool).await.map_err(internal)?;
+    if !member {
+        return Err(AppError::Forbidden);
+    }
+    let call = sqlx::query_as::<_, GroupCallRow>(&format!(
+        "{GROUP_CALL_SELECT} WHERE conversation_id=? AND state='active'"
+    ))
+    .bind(conversation_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(internal)?;
+    Ok(Json(call.map(|call| call.view())))
+}
+
+async fn join_group_call(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(call_id): Path<String>,
+) -> AppResult<Json<GroupCallJoin>> {
+    let sfu = require_sfu(&state)?;
+    let auth = authenticate(&state, &headers).await?;
+    ensure_delivery_allowed(&state, &auth.device_id).await?;
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(internal)?;
+    let call = sqlx::query_as::<_, GroupCallRow>(&format!(
+        "{GROUP_CALL_SELECT} WHERE id=? AND state='active'"
+    ))
+    .bind(&call_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(internal)?
+    .ok_or(AppError::NotFound)?;
+    let member = sqlx::query("SELECT i.leaf_index,d.name,c.current_epoch FROM conversation_device_intervals i JOIN devices d ON d.id=i.device_id JOIN conversations c ON c.id=i.conversation_id WHERE i.conversation_id=? AND i.device_id=? AND i.left_seq IS NULL")
+        .bind(&call.conversation_id).bind(&auth.device_id).fetch_optional(&mut *tx).await.map_err(internal)?.ok_or(AppError::Forbidden)?;
+    let current_epoch: i64 = member.get("current_epoch");
+    if current_epoch != call.mls_epoch {
+        return Err(AppError::Conflict(
+            "call key generation is waiting for the MLS Commit".into(),
+        ));
+    }
+    let leaf_index: i64 = member.get("leaf_index");
+    if !(0..3000).contains(&leaf_index) {
+        return Err(AppError::Conflict(
+            "device has no valid MLS leaf index".into(),
+        ));
+    }
+    let expires_at = now() + SFU_TOKEN_SECONDS;
+    let token = livekit_join_token(
+        sfu,
+        &call,
+        &auth.device_id,
+        member.get::<String, _>("name").as_str(),
+        expires_at,
+    )?;
+    let join_generation: i64 = sqlx::query_scalar("INSERT INTO group_call_credentials(call_id,device_id,key_generation,join_generation,token_expires_at,issued_at,left_at) VALUES (?,?,?,0,?,?,NULL) ON CONFLICT(call_id,device_id) DO UPDATE SET key_generation=excluded.key_generation,join_generation=group_call_credentials.join_generation+1,token_expires_at=excluded.token_expires_at,issued_at=excluded.issued_at,left_at=NULL RETURNING join_generation")
+        .bind(&call.id).bind(&auth.device_id).bind(call.key_generation).bind(expires_at).bind(now()).fetch_one(&mut *tx).await.map_err(internal)?;
+    tx.commit().await.map_err(internal)?;
+    let kid = ((join_generation as u64) << (SFRAME_SENDER_BITS + SFRAME_EPOCH_BITS))
+        | ((leaf_index as u64) << SFRAME_EPOCH_BITS)
+        | ((call.mls_epoch as u64) & ((1_u64 << SFRAME_EPOCH_BITS) - 1));
+    Ok(Json(GroupCallJoin {
+        call: call.view(),
+        sfu_url: sfu.url.clone(),
+        sfu_token: token,
+        token_expires_at: expires_at,
+        sframe_exporter_label: SFRAME_EXPORTER_LABEL.into(),
+        sframe_exporter_context: STANDARD.encode(call.id.as_bytes()),
+        sframe_exporter_length: SFRAME_EXPORTER_LENGTH,
+        sframe_epoch_bits: SFRAME_EPOCH_BITS,
+        sframe_sender_bits: SFRAME_SENDER_BITS,
+        sframe_join_generation: join_generation,
+        sframe_sender_index: leaf_index,
+        sframe_kid: kid,
+    }))
+}
+
+async fn leave_group_call(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(call_id): Path<String>,
+) -> AppResult<StatusCode> {
+    let auth = authenticate(&state, &headers).await?;
+    let changed = sqlx::query(
+        "UPDATE group_call_credentials SET left_at=COALESCE(left_at,?) WHERE call_id=? AND device_id=?",
+    )
+    .bind(now())
+    .bind(call_id)
+    .bind(auth.device_id)
+    .execute(&state.pool)
+    .await
+    .map_err(internal)?;
+    if changed.rows_affected() == 0 {
+        return Err(AppError::NotFound);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn end_group_call(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(call_id): Path<String>,
+) -> AppResult<StatusCode> {
+    let auth = authenticate(&state, &headers).await?;
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(internal)?;
+    let allowed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM group_calls g JOIN conversation_roles r ON r.conversation_id=g.conversation_id WHERE g.id=? AND g.state='active' AND r.account_id=? AND r.state='active' AND (g.started_by_device_id=? OR r.role='owner'))")
+        .bind(&call_id).bind(&auth.account_id).bind(&auth.device_id).fetch_one(&mut *tx).await.map_err(internal)?;
+    if !allowed {
+        return Err(AppError::Forbidden);
+    }
+    sqlx::query("UPDATE group_calls SET state='ended',ended_at=? WHERE id=? AND state='active'")
+        .bind(now())
+        .bind(&call_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
+    sqlx::query("UPDATE group_call_credentials SET left_at=COALESCE(left_at,?) WHERE call_id=?")
+        .bind(now())
+        .bind(&call_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
+    tx.commit().await.map_err(internal)?;
+    audit(
+        "call.ended",
+        Some(&auth.device_id),
+        Some(&call_id),
+        "success",
+    );
+    let _ = state.notifications.send(ServerNotification::CallsChanged);
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn create_attachment(
@@ -2819,6 +3314,8 @@ async fn create_attachment(
     ensure_delivery_allowed(&state, &auth.device_id).await?;
     Uuid::parse_str(&conversation_id)
         .map_err(|_| AppError::Invalid("conversation id must be UUID".into()))?;
+    Uuid::parse_str(&req.request_id)
+        .map_err(|_| AppError::Invalid("request_id must be UUID".into()))?;
     if req.plaintext_size == 0 || req.plaintext_size > MAX_ATTACHMENT_BYTES {
         return Err(AppError::Invalid(
             "attachment size must be between 1 byte and 500 MiB".into(),
@@ -2841,6 +3338,23 @@ async fn create_attachment(
         .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(internal)?;
+    if let Some(existing) = sqlx::query("SELECT id,conversation_id,plaintext_size,ciphertext_size,chunk_count,expires_at FROM attachments WHERE creator_device_id=? AND request_id=?")
+        .bind(&auth.device_id).bind(&req.request_id).fetch_optional(&mut *tx).await.map_err(internal)? {
+        if existing.get::<String, _>("conversation_id") != conversation_id
+            || existing.get::<i64, _>("plaintext_size") != req.plaintext_size as i64
+            || existing.get::<i64, _>("ciphertext_size") != req.ciphertext_size as i64
+            || existing.get::<i64, _>("chunk_count") != i64::from(req.chunk_count)
+        {
+            return Err(AppError::Conflict(
+                "attachment request_id was already used with different metadata".into(),
+            ));
+        }
+        return Ok(Json(CreateAttachmentResponse {
+            attachment_id: existing.get("id"),
+            chunk_size: ATTACHMENT_CHUNK_PLAINTEXT_BYTES,
+            expires_at: existing.get("expires_at"),
+        }));
+    }
     let member: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM conversation_device_intervals WHERE conversation_id=? AND device_id=? AND left_seq IS NULL")
         .bind(&conversation_id).bind(&auth.device_id).fetch_one(&mut *tx).await.map_err(internal)?;
     if member != 1 {
@@ -2855,8 +3369,8 @@ async fn create_attachment(
     }
     let attachment_id = Uuid::new_v4().to_string();
     let expires_at = now() + 86_400;
-    sqlx::query("INSERT INTO attachments(id,conversation_id,creator_device_id,plaintext_size,ciphertext_size,chunk_count,state,created_at,expires_at) VALUES (?,?,?,?,?,?,'uploading',?,?)")
-        .bind(&attachment_id).bind(&conversation_id).bind(&auth.device_id)
+    sqlx::query("INSERT INTO attachments(id,request_id,conversation_id,creator_device_id,plaintext_size,ciphertext_size,chunk_count,state,created_at,expires_at) VALUES (?,?,?,?,?,?,?,'uploading',?,?)")
+        .bind(&attachment_id).bind(&req.request_id).bind(&conversation_id).bind(&auth.device_id)
         .bind(req.plaintext_size as i64).bind(req.ciphertext_size as i64)
         .bind(i64::from(req.chunk_count)).bind(now()).bind(expires_at)
         .execute(&mut *tx).await.map_err(internal)?;
@@ -3013,7 +3527,9 @@ async fn complete_attachment(
     sqlx::query("UPDATE attachments SET state='complete',manifest_hash=?,completed_at=COALESCE(completed_at,?) WHERE id=?")
         .bind(&req.manifest_hash).bind(now()).bind(&attachment_id)
         .execute(&mut *tx).await.map_err(internal)?;
+    inject_fault(&state, "attachment.complete.after_update")?;
     tx.commit().await.map_err(internal)?;
+    inject_fault(&state, "attachment.complete.after_commit")?;
     audit(
         "attachment.completed",
         Some(&auth.device_id),
@@ -3279,7 +3795,7 @@ async fn realtime(
 
 async fn realtime_socket(
     mut socket: WebSocket,
-    mut notifications: broadcast::Receiver<i64>,
+    mut notifications: broadcast::Receiver<ServerNotification>,
     device_id: String,
 ) {
     if socket
@@ -3292,9 +3808,12 @@ async fn realtime_socket(
     loop {
         tokio::select! {
             value = notifications.recv() => match value {
-                Ok(server_seq) => {
+                Ok(ServerNotification::Events(server_seq)) => {
                     let text = format!("{{\"type\":\"events_available\",\"server_seq\":{server_seq}}}");
                     if socket.send(Message::Text(text.into())).await.is_err() { break; }
+                }
+                Ok(ServerNotification::CallsChanged) => {
+                    if socket.send(Message::Text("{\"type\":\"calls_changed\"}".into())).await.is_err() { break; }
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     if socket.send(Message::Text("{\"type\":\"resync_required\"}".into())).await.is_err() { break; }
@@ -3332,7 +3851,12 @@ mod tests {
 
     async fn test_state() -> AppState {
         let database_url = format!("sqlite:///tmp/dodomls-test-{}.db", Uuid::new_v4());
-        let pool = dodomls_storage::connect(&database_url).await.unwrap();
+        let attachment_dir = PathBuf::from(format!("/tmp/dodomls-test-media-{}", Uuid::new_v4()));
+        test_state_with_paths(&database_url, attachment_dir).await
+    }
+
+    async fn test_state_with_paths(database_url: &str, attachment_dir: PathBuf) -> AppState {
+        let pool = dodomls_storage::connect(database_url).await.unwrap();
         let (notifications, _) = broadcast::channel(32);
         AppState {
             pool,
@@ -3344,10 +3868,13 @@ mod tests {
             account_rate_limit_per_minute: 10_000,
             trusted_proxy_ips: Arc::default(),
             totp_encryption_key: Arc::new([42_u8; 32]),
-            attachment_dir: Arc::new(PathBuf::from(format!(
-                "/tmp/dodomls-test-media-{}",
-                Uuid::new_v4()
-            ))),
+            attachment_dir: Arc::new(attachment_dir),
+            sfu: Some(Arc::new(SfuConfig {
+                url: "wss://sfu.test.invalid".into(),
+                api_key: "test-api-key".into(),
+                api_secret: Zeroizing::new("test-api-secret-that-is-at-least-32-bytes".into()),
+            })),
+            fault_injection: None,
         }
     }
 
@@ -3422,7 +3949,7 @@ mod tests {
     fn mls_wire_messages(
         group_id: &str,
         target_device_id: &str,
-    ) -> (String, String, String, String) {
+    ) -> (String, String, String, String, String) {
         fn credential(
             provider: &OpenMlsRustCrypto,
             identity: &[u8],
@@ -3488,7 +4015,18 @@ mod tests {
             .create_message(&alice_provider, &alice_signer, b"encrypted text")
             .unwrap();
         let message = STANDARD.encode(message.tls_serialize_detached().unwrap());
-        (commit, welcome, message, reference)
+        let membership_config = MlsGroupJoinConfig::builder()
+            .use_ratchet_tree_extension(true)
+            .wire_format_policy(MIXED_PLAINTEXT_WIRE_FORMAT_POLICY)
+            .build();
+        group
+            .set_configuration(alice_provider.storage(), &membership_config)
+            .unwrap();
+        let (remove, _, _) = group
+            .remove_members(&alice_provider, &alice_signer, &[LeafNodeIndex::new(1)])
+            .unwrap();
+        let remove = STANDARD.encode(remove.tls_serialize_detached().unwrap());
+        (commit, welcome, message, reference, remove)
     }
 
     async fn insert_claimed_package(state: &AppState, device_id: &str, reference: &str) {
@@ -4826,7 +5364,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let (commit, welcome, _, _) = mls_wire_messages(&conversation.id, &bob.device_id);
+        let (commit, welcome, _, _, _) = mls_wire_messages(&conversation.id, &bob.device_id);
         let locked_reference = STANDARD.encode(b"different-key-package-reference");
         insert_claimed_package(&state, &bob.device_id, &locked_reference).await;
         let Json(intent) = create_intent(
@@ -4890,7 +5428,8 @@ mod tests {
         let job_id = Uuid::new_v4().to_string();
         sqlx::query("INSERT INTO device_lifecycle_jobs(id,account_id,device_id,conversation_id,operation,reason,state,created_at,updated_at) VALUES (?,?,?,?,'add','new_device','pending',?,?)")
             .bind(&job_id).bind(&bob.account_id).bind(&bob.device_id).bind(&conversation.id).bind(now()).bind(now()).execute(&state.pool).await.unwrap();
-        let (commit, welcome, _, reference) = mls_wire_messages(&conversation.id, &bob.device_id);
+        let (commit, welcome, _, reference, _) =
+            mls_wire_messages(&conversation.id, &bob.device_id);
         insert_claimed_package(&state, &bob.device_id, &reference).await;
         let Json(intent) = create_intent(
             State(state.clone()),
@@ -4972,6 +5511,190 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn group_call_uses_livekit_token_and_rotates_with_mls_membership() {
+        let state = test_state().await;
+        let alice = register(&state, "Alice camera").await;
+        let bob = register(&state, "Bob camera").await;
+        let Json(conversation) = create_conversation(
+            State(state.clone()),
+            alice.headers.clone(),
+            Json(CreateConversationRequest {
+                kind: ConversationKind::Group,
+                target_username: None,
+                name: Some("Video group".into()),
+            }),
+        )
+        .await
+        .unwrap();
+        let request_id = Uuid::new_v4().to_string();
+        let Json(call) = start_group_call(
+            State(state.clone()),
+            alice.headers.clone(),
+            Path(conversation.id.clone()),
+            Json(StartGroupCallRequest {
+                request_id: request_id.clone(),
+            }),
+        )
+        .await
+        .unwrap();
+        let Json(duplicate) = start_group_call(
+            State(state.clone()),
+            alice.headers.clone(),
+            Path(conversation.id.clone()),
+            Json(StartGroupCallRequest { request_id }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(duplicate.id, call.id);
+        assert_eq!(call.mls_epoch, 0);
+        let Json(alice_join) = join_group_call(
+            State(state.clone()),
+            alice.headers.clone(),
+            Path(call.id.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(alice_join.sframe_sender_index, 0);
+        assert_eq!(alice_join.sframe_kid, 0);
+        assert_eq!(
+            STANDARD
+                .decode(&alice_join.sframe_exporter_context)
+                .unwrap(),
+            call.id.as_bytes()
+        );
+        let token_parts: Vec<_> = alice_join.sfu_token.split('.').collect();
+        assert_eq!(token_parts.len(), 3);
+        let mut mac =
+            <HmacSha256 as Mac>::new_from_slice(b"test-api-secret-that-is-at-least-32-bytes")
+                .unwrap();
+        mac.update(format!("{}.{}", token_parts[0], token_parts[1]).as_bytes());
+        mac.verify_slice(&URL_SAFE_NO_PAD.decode(token_parts[2]).unwrap())
+            .unwrap();
+        let claims: serde_json::Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(token_parts[1]).unwrap()).unwrap();
+        assert_eq!(claims["iss"], "test-api-key");
+        assert_eq!(claims["sub"], alice.device_id);
+        assert_eq!(claims["video"]["roomJoin"], true);
+        assert_eq!(claims["video"]["canPublishData"], false);
+
+        let (commit, welcome, _, reference, remove_commit) =
+            mls_wire_messages(&conversation.id, &bob.device_id);
+        insert_claimed_package(&state, &bob.device_id, &reference).await;
+        let Json(intent) = create_intent(
+            State(state.clone()),
+            alice.headers.clone(),
+            Path(conversation.id.clone()),
+            Json(CreateIntentRequest {
+                expected_epoch: 0,
+                delta: MembershipDelta {
+                    add_device_ids: vec![bob.device_id.clone()],
+                    add_key_package_refs: [(bob.device_id.clone(), reference)]
+                        .into_iter()
+                        .collect(),
+                    remove_device_ids: vec![],
+                },
+            }),
+        )
+        .await
+        .unwrap();
+        let _ = submit_commit(
+            State(state.clone()),
+            alice.headers.clone(),
+            Path(conversation.id.clone()),
+            Json(SubmitCommitRequest {
+                request_id: Uuid::new_v4().to_string(),
+                intent_id: intent.intent_id,
+                expected_epoch: 0,
+                mls_public_message: commit,
+                welcomes: vec![WelcomeInput {
+                    target_device_id: bob.device_id.clone(),
+                    blob: welcome,
+                }],
+            }),
+        )
+        .await
+        .unwrap();
+        let Json(active) = active_group_call(
+            State(state.clone()),
+            alice.headers.clone(),
+            Path(conversation.id),
+        )
+        .await
+        .unwrap();
+        let active = active.unwrap();
+        assert_eq!(active.mls_epoch, 1);
+        assert_eq!(active.key_generation, 1);
+        let Json(bob_join) = join_group_call(
+            State(state.clone()),
+            bob.headers.clone(),
+            Path(call.id.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bob_join.call.key_generation, 1);
+        assert_eq!(bob_join.sframe_sender_index, 1);
+        assert_eq!(bob_join.sframe_kid, (1_u64 << SFRAME_EPOCH_BITS) | 1);
+        let Json(remove_intent) = create_intent(
+            State(state.clone()),
+            alice.headers.clone(),
+            Path(active.conversation_id.clone()),
+            Json(CreateIntentRequest {
+                expected_epoch: 1,
+                delta: MembershipDelta {
+                    add_device_ids: vec![],
+                    add_key_package_refs: Default::default(),
+                    remove_device_ids: vec![bob.device_id.clone()],
+                },
+            }),
+        )
+        .await
+        .unwrap();
+        let _ = submit_commit(
+            State(state.clone()),
+            alice.headers.clone(),
+            Path(active.conversation_id.clone()),
+            Json(SubmitCommitRequest {
+                request_id: Uuid::new_v4().to_string(),
+                intent_id: remove_intent.intent_id,
+                expected_epoch: 1,
+                mls_public_message: remove_commit,
+                welcomes: vec![],
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            join_group_call(State(state.clone()), bob.headers, Path(call.id.clone())).await,
+            Err(AppError::Forbidden)
+        ));
+        let Json(rotated) = active_group_call(
+            State(state.clone()),
+            alice.headers.clone(),
+            Path(active.conversation_id),
+        )
+        .await
+        .unwrap();
+        let rotated = rotated.unwrap();
+        assert_eq!(rotated.mls_epoch, 2);
+        assert_eq!(rotated.key_generation, 2);
+        let Json(alice_rejoin) = join_group_call(
+            State(state.clone()),
+            alice.headers.clone(),
+            Path(call.id.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(alice_rejoin.sframe_join_generation, 1);
+        assert_eq!(
+            alice_rejoin.sframe_kid,
+            (1_u64 << (SFRAME_SENDER_BITS + SFRAME_EPOCH_BITS)) | 2
+        );
+        end_group_call(State(state), alice.headers, Path(call.id))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn text_delivery_is_idempotent_and_respects_membership() {
         let state = test_state().await;
         let alice = register(&state, "Alice laptop").await;
@@ -4987,7 +5710,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let (commit_wire, welcome_wire, message_wire, key_package_ref) =
+        let (commit_wire, welcome_wire, message_wire, key_package_ref, _) =
             mls_wire_messages(&conversation.id, &bob.device_id);
         insert_claimed_package(&state, &bob.device_id, &key_package_ref).await;
         let Json(intent) = create_intent(
@@ -5073,6 +5796,251 @@ mod tests {
         assert_eq!(welcomes.len(), 1);
     }
 
+    async fn assert_restarted_database_is_valid(pool: &SqlitePool) {
+        let integrity: String = sqlx::query_scalar("PRAGMA integrity_check")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(integrity, "ok");
+        assert!(
+            sqlx::query("PRAGMA foreign_key_check")
+                .fetch_all(pool)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn commit_crash_points_restart_to_pre_or_post_transaction_state() {
+        for fault_point in [
+            "commit.after_event",
+            "commit.after_acl",
+            "commit.after_welcomes",
+            "commit.after_commit",
+        ] {
+            let database_url = format!("sqlite:///tmp/dodomls-fault-{}.db", Uuid::new_v4());
+            let attachment_dir =
+                PathBuf::from(format!("/tmp/dodomls-fault-media-{}", Uuid::new_v4()));
+            let mut state = test_state_with_paths(&database_url, attachment_dir).await;
+            let alice = register(&state, "Alice").await;
+            let bob = register(&state, "Bob").await;
+            let Json(conversation) = create_conversation(
+                State(state.clone()),
+                alice.headers.clone(),
+                Json(CreateConversationRequest {
+                    kind: ConversationKind::Group,
+                    target_username: None,
+                    name: Some("Crash consistency".into()),
+                }),
+            )
+            .await
+            .unwrap();
+            let (commit, welcome, _, reference, _) =
+                mls_wire_messages(&conversation.id, &bob.device_id);
+            insert_claimed_package(&state, &bob.device_id, &reference).await;
+            let Json(intent) = create_intent(
+                State(state.clone()),
+                alice.headers.clone(),
+                Path(conversation.id.clone()),
+                Json(CreateIntentRequest {
+                    expected_epoch: 0,
+                    delta: MembershipDelta {
+                        add_device_ids: vec![bob.device_id.clone()],
+                        add_key_package_refs: [(bob.device_id.clone(), reference.clone())]
+                            .into_iter()
+                            .collect(),
+                        remove_device_ids: vec![],
+                    },
+                }),
+            )
+            .await
+            .unwrap();
+            state.fault_injection = Some(FaultInjection {
+                point: fault_point.into(),
+            });
+            let result = submit_commit(
+                State(state.clone()),
+                alice.headers,
+                Path(conversation.id.clone()),
+                Json(SubmitCommitRequest {
+                    request_id: Uuid::new_v4().to_string(),
+                    intent_id: intent.intent_id.clone(),
+                    expected_epoch: 0,
+                    mls_public_message: commit,
+                    welcomes: vec![WelcomeInput {
+                        target_device_id: bob.device_id.clone(),
+                        blob: welcome,
+                    }],
+                }),
+            )
+            .await;
+            assert!(matches!(result, Err(AppError::Internal(_))));
+            state.pool.close().await;
+
+            let pool = dodomls_storage::connect(&database_url).await.unwrap();
+            assert_restarted_database_is_valid(&pool).await;
+            let committed = fault_point == "commit.after_commit";
+            let conversation_row =
+                sqlx::query("SELECT current_epoch,next_group_seq FROM conversations WHERE id=?")
+                    .bind(&conversation.id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                conversation_row.get::<i64, _>("current_epoch"),
+                i64::from(committed)
+            );
+            assert_eq!(
+                conversation_row.get::<i64, _>("next_group_seq"),
+                if committed { 2 } else { 1 }
+            );
+            let commit_events: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM events WHERE conversation_id=? AND kind='commit'",
+            )
+            .bind(&conversation.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(commit_events, i64::from(committed));
+            let active_target: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM conversation_device_intervals WHERE conversation_id=? AND device_id=? AND left_seq IS NULL")
+                .bind(&conversation.id).bind(&bob.device_id).fetch_one(&pool).await.unwrap();
+            assert_eq!(active_target, i64::from(committed));
+            let active_role: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM conversation_roles WHERE conversation_id=? AND account_id=? AND state='active'")
+                .bind(&conversation.id).bind(&bob.account_id).fetch_one(&pool).await.unwrap();
+            assert_eq!(active_role, i64::from(committed));
+            let welcomes: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM welcomes WHERE conversation_id=? AND target_device_id=?",
+            )
+            .bind(&conversation.id)
+            .bind(&bob.device_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(welcomes, i64::from(committed));
+            let intent_state: String =
+                sqlx::query_scalar("SELECT state FROM membership_intents WHERE id=?")
+                    .bind(&intent.intent_id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                intent_state,
+                if committed { "committed" } else { "pending" }
+            );
+            let package_state: String =
+                sqlx::query_scalar("SELECT state FROM key_packages WHERE ref_hash=?")
+                    .bind(reference)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                package_state,
+                if committed { "committed" } else { "claimed" }
+            );
+            pool.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn attachment_completion_crash_points_restart_consistently() {
+        for fault_point in [
+            "attachment.complete.after_update",
+            "attachment.complete.after_commit",
+        ] {
+            let database_url = format!("sqlite:///tmp/dodomls-fault-{}.db", Uuid::new_v4());
+            let attachment_dir =
+                PathBuf::from(format!("/tmp/dodomls-fault-media-{}", Uuid::new_v4()));
+            let mut state = test_state_with_paths(&database_url, attachment_dir.clone()).await;
+            let alice = register(&state, "Alice").await;
+            let Json(conversation) = create_conversation(
+                State(state.clone()),
+                alice.headers.clone(),
+                Json(CreateConversationRequest {
+                    kind: ConversationKind::Group,
+                    target_username: None,
+                    name: Some("Attachment crash consistency".into()),
+                }),
+            )
+            .await
+            .unwrap();
+            let ciphertext = Bytes::from(vec![7_u8; 1024 + ATTACHMENT_TAG_BYTES]);
+            let chunk_hash = hex_digest(&ciphertext);
+            let Json(created) = create_attachment(
+                State(state.clone()),
+                alice.headers.clone(),
+                Path(conversation.id),
+                Json(CreateAttachmentRequest {
+                    request_id: Uuid::new_v4().to_string(),
+                    plaintext_size: 1024,
+                    ciphertext_size: ciphertext.len() as u64,
+                    chunk_count: 1,
+                }),
+            )
+            .await
+            .unwrap();
+            let mut upload_headers = alice.headers.clone();
+            upload_headers.insert("x-chunk-sha256", chunk_hash.parse().unwrap());
+            upload_attachment_chunk(
+                State(state.clone()),
+                upload_headers,
+                Path((created.attachment_id.clone(), 0)),
+                ciphertext.clone(),
+            )
+            .await
+            .unwrap();
+            let manifest_hash =
+                attachment_manifest_hash(std::slice::from_ref(&chunk_hash)).unwrap();
+            state.fault_injection = Some(FaultInjection {
+                point: fault_point.into(),
+            });
+            let result = complete_attachment(
+                State(state.clone()),
+                alice.headers,
+                Path(created.attachment_id.clone()),
+                Json(CompleteAttachmentRequest {
+                    chunk_hashes: vec![chunk_hash.clone()],
+                    manifest_hash: manifest_hash.clone(),
+                }),
+            )
+            .await;
+            assert!(matches!(result, Err(AppError::Internal(_))));
+            state.pool.close().await;
+
+            let pool = dodomls_storage::connect(&database_url).await.unwrap();
+            assert_restarted_database_is_valid(&pool).await;
+            let committed = fault_point == "attachment.complete.after_commit";
+            let row =
+                sqlx::query("SELECT state,manifest_hash,completed_at FROM attachments WHERE id=?")
+                    .bind(&created.attachment_id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                row.get::<String, _>("state"),
+                if committed { "complete" } else { "uploading" }
+            );
+            assert_eq!(
+                row.get::<Option<String>, _>("manifest_hash"),
+                committed.then(|| manifest_hash.clone())
+            );
+            assert_eq!(
+                row.get::<Option<i64>, _>("completed_at").is_some(),
+                committed
+            );
+            let stored_chunks: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM attachment_chunks WHERE attachment_id=?")
+                    .bind(&created.attachment_id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(stored_chunks, 1);
+            let path = attachment_chunk_path(&attachment_dir, &created.attachment_id, 0);
+            assert_eq!(tokio::fs::read(path).await.unwrap(), ciphertext);
+            pool.close().await;
+        }
+    }
+
     #[tokio::test]
     async fn only_one_commit_wins_an_epoch() {
         let state = test_state().await;
@@ -5090,9 +6058,9 @@ mod tests {
         )
         .await
         .unwrap();
-        let (commit1, welcome1, _, reference1) =
+        let (commit1, welcome1, _, reference1, _) =
             mls_wire_messages(&conversation.id, &bob.device_id);
-        let (commit2, welcome2, _, reference2) =
+        let (commit2, welcome2, _, reference2, _) =
             mls_wire_messages(&conversation.id, &carol.device_id);
         insert_claimed_package(&state, &bob.device_id, &reference1).await;
         insert_claimed_package(&state, &carol.device_id, &reference2).await;
@@ -5178,18 +6146,30 @@ mod tests {
         .unwrap();
         let ciphertext = Bytes::from(vec![7_u8; 1024 + ATTACHMENT_TAG_BYTES]);
         let ciphertext_hash = hex_digest(&ciphertext);
+        let create_request_id = Uuid::new_v4().to_string();
+        let make_create_request = || CreateAttachmentRequest {
+            request_id: create_request_id.clone(),
+            plaintext_size: 1024,
+            ciphertext_size: ciphertext.len() as u64,
+            chunk_count: 1,
+        };
         let Json(created) = create_attachment(
             State(state.clone()),
             alice.headers.clone(),
             Path(conversation.id.clone()),
-            Json(CreateAttachmentRequest {
-                plaintext_size: 1024,
-                ciphertext_size: ciphertext.len() as u64,
-                chunk_count: 1,
-            }),
+            Json(make_create_request()),
         )
         .await
         .unwrap();
+        let Json(retried_create) = create_attachment(
+            State(state.clone()),
+            alice.headers.clone(),
+            Path(conversation.id.clone()),
+            Json(make_create_request()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(created.attachment_id, retried_create.attachment_id);
         let mut upload_headers = alice.headers.clone();
         upload_headers.insert("x-chunk-sha256", ciphertext_hash.parse().unwrap());
         upload_attachment_chunk(
@@ -5261,6 +6241,24 @@ mod tests {
         .unwrap();
         sqlx::query("UPDATE attachments SET expires_at=0 WHERE id=?")
             .bind(&created.attachment_id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO backup_leases(id,created_at,expires_at) VALUES (?, ?, ?)")
+            .bind(Uuid::new_v4().to_string())
+            .bind(now())
+            .bind(now() + 60)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            cleanup_expired_attachments(&state.pool, &state.attachment_dir)
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(attachment_directory(&state.attachment_dir, &created.attachment_id).exists());
+        sqlx::query("DELETE FROM backup_leases")
             .execute(&state.pool)
             .await
             .unwrap();

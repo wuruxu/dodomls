@@ -1,0 +1,26 @@
+{
+	email {$ACME_EMAIL}
+	admin off
+}
+
+{$DODOMLS_DOMAIN} {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		Content-Security-Policy "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src 'self' data:"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+
+	request_body {
+		# The Rust router still enforces 384 KiB for ordinary APIs and 4 MiB + AEAD tag
+		# for attachment chunks. This edge ceiling only needs to admit the largest route.
+		max_size 5MB
+	}
+
+	reverse_proxy {$DODOMLS_UPSTREAM:127.0.0.1:8080}
+}

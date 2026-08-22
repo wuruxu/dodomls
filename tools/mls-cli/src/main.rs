@@ -6,8 +6,10 @@ use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
 };
 use clap::{Parser, Subcommand, ValueEnum};
+use dodomls_domain::{GroupCallJoin, GroupCallView};
 use ed25519_dalek::{Signer as _, SigningKey};
 use futures_util::{SinkExt as _, StreamExt as _};
+use hkdf::Hkdf;
 use hmac::{Hmac, Mac as _};
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
@@ -175,6 +177,9 @@ enum Command {
         path: PathBuf,
         #[arg(long, default_value = "application/octet-stream")]
         mime: String,
+        /// Discard matching local upload progress and create a fresh encrypted upload.
+        #[arg(long)]
+        restart: bool,
     },
     /// Download and decrypt an attachment referenced in local message history.
     ReceiveFile {
@@ -187,7 +192,7 @@ enum Command {
     },
     /// Receive Welcomes, commits and application messages, then advance the durable cursor.
     Sync,
-    /// Retry durable KeyPackage, Commit and message outboxes.
+    /// Retry durable KeyPackage, Commit, message and attachment-upload outboxes.
     Retry,
     /// Stay connected and print incoming messages until Ctrl-C.
     Watch,
@@ -241,6 +246,34 @@ enum Command {
         conversation: String,
         #[arg(long)]
         name: String,
+    },
+    /// Start or return the active LiveKit-backed group call.
+    CallStart {
+        #[arg(long)]
+        conversation: String,
+    },
+    /// Show the active group call, if any.
+    CallStatus {
+        #[arg(long)]
+        conversation: String,
+    },
+    /// Mint a short-lived SFU token and export this epoch's SFrame base key.
+    CallJoin {
+        #[arg(long)]
+        call: String,
+        /// Private JSON handoff for a LiveKit/SFrame media client.
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Mark this device as having left a call.
+    CallLeave {
+        #[arg(long)]
+        call: String,
+    },
+    /// End a call; allowed for its starter or the group owner.
+    CallEnd {
+        #[arg(long)]
+        call: String,
     },
     /// Set a local alias for an account.
     SetAlias {
@@ -381,6 +414,25 @@ struct ApplicationEnvelope {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+struct PendingAttachmentUpload {
+    upload_request_id: String,
+    message_request_id: String,
+    client_message_id: String,
+    conversation_id: String,
+    source_path: String,
+    source_sha256: String,
+    filename: String,
+    mime: String,
+    plaintext_size: u64,
+    file_key: String,
+    nonce_base: String,
+    #[serde(default)]
+    attachment_id: Option<String>,
+    chunk_hashes: Vec<Option<String>>,
+    created_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct LocalMessage {
     id: String,
     #[serde(default)]
@@ -414,6 +466,45 @@ struct PendingCommit {
     expected_epoch: u64,
     blob: String,
     welcomes: Vec<PendingWelcome>,
+}
+
+#[derive(Serialize)]
+struct CallJoinBundle {
+    version: u8,
+    call: GroupCallView,
+    sfu_url: String,
+    sfu_token: String,
+    token_expires_at: i64,
+    sframe_exporter_label: String,
+    sframe_exporter_context: String,
+    sframe_exporter_length: usize,
+    sframe_epoch_bits: u8,
+    sframe_sender_bits: u8,
+    sframe_join_generation: i64,
+    sframe_sender_index: i64,
+    sframe_kid: u64,
+    sframe_cipher_suite: u16,
+    sframe_base_key: String,
+    sframe_key: String,
+    sframe_salt: String,
+}
+
+fn derive_sframe_key_salt(base_key: &[u8], kid: u64) -> anyhow::Result<([u8; 16], [u8; 12])> {
+    const CIPHER_SUITE: u16 = 0x0004;
+    let hkdf = Hkdf::<Sha256>::new(None, base_key);
+    let mut key_label = b"SFrame 1.0 Secret key ".to_vec();
+    key_label.extend_from_slice(&kid.to_be_bytes());
+    key_label.extend_from_slice(&CIPHER_SUITE.to_be_bytes());
+    let mut salt_label = b"SFrame 1.0 Secret salt ".to_vec();
+    salt_label.extend_from_slice(&kid.to_be_bytes());
+    salt_label.extend_from_slice(&CIPHER_SUITE.to_be_bytes());
+    let mut key = [0_u8; 16];
+    let mut salt = [0_u8; 12];
+    hkdf.expand(&key_label, &mut key)
+        .map_err(|_| anyhow::anyhow!("derive SFrame key"))?;
+    hkdf.expand(&salt_label, &mut salt)
+        .map_err(|_| anyhow::anyhow!("derive SFrame salt"))?;
+    Ok((key, salt))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -451,6 +542,8 @@ struct ClientState {
     pending_key_packages: Vec<PendingKeyPackage>,
     pending_messages: Vec<PendingMessage>,
     pending_commits: Vec<PendingCommit>,
+    #[serde(default)]
+    pending_attachment_uploads: Vec<PendingAttachmentUpload>,
 }
 
 struct LocalClient {
@@ -835,10 +928,11 @@ fn field(value: &Value, name: &str) -> anyhow::Result<String> {
 }
 
 fn sha256_hex(value: &[u8]) -> String {
-    Sha256::digest(value)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    hex_bytes(&Sha256::digest(value))
+}
+
+fn hex_bytes(value: &[u8]) -> String {
+    value.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn attachment_manifest_hash(chunk_hashes: &[String]) -> anyhow::Result<String> {
@@ -1576,6 +1670,10 @@ async fn sync_events(
                         .state
                         .pending_commits
                         .retain(|pending| pending.conversation_id != conversation_id);
+                    local
+                        .state
+                        .pending_attachment_uploads
+                        .retain(|pending| pending.conversation_id != conversation_id);
                     messages.push(format!(
                         "[{conversation_id}] system: this device was removed; local MLS group secrets were deleted"
                     ));
@@ -1632,11 +1730,21 @@ async fn queue_message(
         path,
         password,
         conversation_id,
-        text.as_bytes(),
-        text,
-        None,
+        QueuedApplication {
+            plaintext: text.as_bytes(),
+            display_text: text,
+            attachment: None,
+            message_ids: None,
+        },
     )
     .await
+}
+
+struct QueuedApplication<'a> {
+    plaintext: &'a [u8],
+    display_text: &'a str,
+    attachment: Option<LocalAttachment>,
+    message_ids: Option<(String, String)>,
 }
 
 async fn queue_application_message(
@@ -1644,11 +1752,9 @@ async fn queue_application_message(
     path: &Path,
     password: &str,
     conversation_id: &str,
-    plaintext: &[u8],
-    display_text: &str,
-    attachment: Option<LocalAttachment>,
+    application: QueuedApplication<'_>,
 ) -> anyhow::Result<()> {
-    ensure!(!plaintext.is_empty(), "message cannot be empty");
+    ensure!(!application.plaintext.is_empty(), "message cannot be empty");
     let mut group = load_group(local, conversation_id)?;
     ensure!(
         !local
@@ -1658,17 +1764,37 @@ async fn queue_application_message(
             .any(|pending| pending.conversation_id == conversation_id),
         "conversation has an unconfirmed pending Commit; run retry first"
     );
+    let (request_id, client_message_id) = application
+        .message_ids
+        .unwrap_or_else(|| (Uuid::new_v4().to_string(), Uuid::new_v4().to_string()));
+    if local
+        .state
+        .pending_messages
+        .iter()
+        .any(|pending| pending.client_message_id == client_message_id)
+        || local
+            .state
+            .message_history
+            .values()
+            .flatten()
+            .any(|message| message.id == client_message_id)
+    {
+        return Ok(());
+    }
     let epoch = group.epoch().as_u64();
-    let message = group.create_message(&local.provider, &local.state.mls_signer, plaintext)?;
-    let client_message_id = Uuid::new_v4().to_string();
+    let message = group.create_message(
+        &local.provider,
+        &local.state.mls_signer,
+        application.plaintext,
+    )?;
     local.state.pending_messages.push(PendingMessage {
         conversation_id: conversation_id.into(),
-        request_id: Uuid::new_v4().to_string(),
+        request_id,
         client_message_id: client_message_id.clone(),
         epoch,
         blob: STANDARD.encode(message.tls_serialize_detached()?),
-        text: display_text.into(),
-        attachment: attachment.clone(),
+        text: application.display_text.into(),
+        attachment: application.attachment.clone(),
     });
     let account_id = local.state.account_id.clone();
     let device_id = local.state.device_id.clone();
@@ -1684,10 +1810,10 @@ async fn queue_application_message(
             sender_device_id: device_id,
             sender_device_name: Some(device_name),
             sent_by_me: true,
-            text: display_text.into(),
+            text: application.display_text.into(),
             created_at: chrono::Utc::now().timestamp(),
             delivery_state: "pending".into(),
-            attachment,
+            attachment: application.attachment,
         },
     );
     save(path, password, local)
@@ -1706,63 +1832,134 @@ async fn response_bytes(response: reqwest::Response) -> anyhow::Result<Vec<u8>> 
     Ok(bytes.to_vec())
 }
 
-async fn send_attachment(
+fn fingerprint_file(path: &Path) -> anyhow::Result<(u64, String)> {
+    let metadata =
+        fs::metadata(path).with_context(|| format!("inspect attachment {}", path.display()))?;
+    ensure!(metadata.is_file(), "attachment path is not a regular file");
+    ensure!(
+        metadata.len() > 0 && metadata.len() <= MAX_ATTACHMENT_BYTES,
+        "attachment size must be between 1 byte and 500 MiB"
+    );
+    let mut file = fs::File::open(path)?;
+    let mut digest = Sha256::new();
+    let mut buffer = Zeroizing::new(vec![0_u8; 1024 * 1024]);
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        digest.update(&buffer[..read]);
+    }
+    Ok((metadata.len(), hex_bytes(&digest.finalize())))
+}
+
+fn pending_upload_position(state: &ClientState, request_id: &str) -> anyhow::Result<usize> {
+    state
+        .pending_attachment_uploads
+        .iter()
+        .position(|upload| upload.upload_request_id == request_id)
+        .context("attachment upload task disappeared")
+}
+
+fn upload_message_exists(state: &ClientState, upload: &PendingAttachmentUpload) -> bool {
+    state
+        .pending_messages
+        .iter()
+        .any(|message| message.client_message_id == upload.client_message_id)
+        || state
+            .message_history
+            .values()
+            .flatten()
+            .any(|message| message.id == upload.client_message_id)
+}
+
+fn verified_upload_source(upload: &PendingAttachmentUpload) -> anyhow::Result<PathBuf> {
+    let source_path = PathBuf::from(&upload.source_path);
+    let (current_size, current_hash) = fingerprint_file(&source_path)?;
+    ensure!(
+        current_size == upload.plaintext_size && current_hash == upload.source_sha256,
+        "attachment source changed after the upload task was created; restore the original file or start a new upload"
+    );
+    Ok(source_path)
+}
+
+async fn resume_attachment_upload(
     http: &Client,
     local: &mut LocalClient,
     state_path: &Path,
     password: &str,
-    conversation_id: &str,
-    input_path: &Path,
-    mime: &str,
+    upload_request_id: &str,
 ) -> anyhow::Result<String> {
-    let metadata = fs::metadata(input_path)
-        .with_context(|| format!("inspect attachment {}", input_path.display()))?;
-    ensure!(metadata.is_file(), "attachment path is not a regular file");
-    let plaintext_size = metadata.len();
-    ensure!(
-        plaintext_size > 0 && plaintext_size <= MAX_ATTACHMENT_BYTES,
-        "attachment size must be between 1 byte and 500 MiB"
-    );
-    ensure!(
-        !mime.is_empty() && mime.len() <= 127 && mime.bytes().all(|byte| byte.is_ascii_graphic()),
-        "invalid MIME type"
-    );
-    let filename = input_path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .context("attachment path has no filename")?;
-    ensure!(
-        !filename.is_empty() && filename.len() <= 255 && !filename.chars().any(char::is_control),
-        "attachment filename is too long"
-    );
-    let chunk_count = plaintext_size.div_ceil(ATTACHMENT_CHUNK_BYTES as u64);
-    let ciphertext_size = plaintext_size + chunk_count * ATTACHMENT_TAG_BYTES as u64;
+    let position = pending_upload_position(&local.state, upload_request_id)?;
+    let mut upload = local.state.pending_attachment_uploads[position].clone();
+    if upload_message_exists(&local.state, &upload) {
+        let attachment_id = upload
+            .attachment_id
+            .clone()
+            .context("queued attachment message has no attachment id")?;
+        request(
+            http,
+            Method::POST,
+            format!(
+                "{}/v1/attachments/{attachment_id}/reference",
+                local.state.server
+            ),
+            Some(&local.state.access_token),
+            None,
+        )
+        .await?;
+        flush_messages(http, local).await?;
+        save(state_path, password, local)?;
+        local
+            .state
+            .pending_attachment_uploads
+            .retain(|pending| pending.upload_request_id != upload_request_id);
+        save(state_path, password, local)?;
+        return Ok(attachment_id);
+    }
+    let source_path = verified_upload_source(&upload)?;
+
+    // Repeating session creation is intentional. The server keys it by the durable request id,
+    // so a lost create response is recoverable and an expired/cleaned session can be recreated.
+    let chunk_count = upload.chunk_hashes.len() as u64;
     let created = request(
         http,
         Method::POST,
         format!(
-            "{}/v1/conversations/{conversation_id}/attachments",
-            local.state.server
+            "{}/v1/conversations/{}/attachments",
+            local.state.server, upload.conversation_id
         ),
         Some(&local.state.access_token),
         Some(json!({
-            "plaintext_size": plaintext_size,
-            "ciphertext_size": ciphertext_size,
+            "request_id": upload.upload_request_id,
+            "plaintext_size": upload.plaintext_size,
+            "ciphertext_size": upload.plaintext_size + chunk_count * ATTACHMENT_TAG_BYTES as u64,
             "chunk_count": chunk_count
         })),
     )
     .await?;
     let attachment_id = field(&created, "attachment_id")?;
-    let mut raw_key = [0_u8; 32];
-    let mut nonce_base = [0_u8; 16];
-    OsRng.fill_bytes(&mut raw_key);
-    OsRng.fill_bytes(&mut nonce_base);
+    if upload.attachment_id.as_deref() != Some(&attachment_id) {
+        upload.attachment_id = Some(attachment_id.clone());
+        upload.chunk_hashes.fill(None);
+        let position = pending_upload_position(&local.state, upload_request_id)?;
+        local.state.pending_attachment_uploads[position] = upload.clone();
+        save(state_path, password, local)?;
+    }
+
+    let raw_key: [u8; 32] = STANDARD
+        .decode(&upload.file_key)?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("invalid pending attachment key"))?;
+    let nonce_base: [u8; 16] = STANDARD
+        .decode(&upload.nonce_base)?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("invalid pending attachment nonce"))?;
     let key = Zeroizing::new(raw_key);
     let cipher = XChaCha20Poly1305::new((&*key).into());
-    let mut input = fs::File::open(input_path)?;
-    let mut chunk_hashes = Vec::with_capacity(chunk_count as usize);
+    let mut input = fs::File::open(&source_path)?;
     for index in 0..chunk_count {
-        let mut plaintext = Vec::with_capacity(ATTACHMENT_CHUNK_BYTES);
+        let mut plaintext = Zeroizing::new(Vec::with_capacity(ATTACHMENT_CHUNK_BYTES));
         std::io::Read::by_ref(&mut input)
             .take(ATTACHMENT_CHUNK_BYTES as u64)
             .read_to_end(&mut plaintext)?;
@@ -1778,8 +1975,14 @@ async fn send_attachment(
                 },
             )
             .map_err(|_| anyhow::anyhow!("encrypt attachment chunk"))?;
-        plaintext.zeroize();
         let hash = sha256_hex(&ciphertext);
+        if let Some(stored_hash) = &upload.chunk_hashes[index as usize] {
+            ensure!(
+                stored_hash == &hash,
+                "attachment chunk no longer matches its persisted upload progress"
+            );
+            continue;
+        }
         let response = http
             .put(format!(
                 "{}/v1/attachments/{attachment_id}/chunks/{index}",
@@ -1791,13 +1994,22 @@ async fn send_attachment(
             .send()
             .await?;
         response_bytes(response).await?;
-        chunk_hashes.push(hash);
+        upload.chunk_hashes[index as usize] = Some(hash);
+        let position = pending_upload_position(&local.state, upload_request_id)?;
+        local.state.pending_attachment_uploads[position] = upload.clone();
+        save(state_path, password, local)?;
     }
     let mut trailing = [0_u8; 1];
     ensure!(
         input.read(&mut trailing)? == 0,
         "attachment changed while reading"
     );
+    verified_upload_source(&upload)?;
+    let chunk_hashes: Vec<String> = upload
+        .chunk_hashes
+        .iter()
+        .map(|hash| hash.clone().context("attachment chunk was not uploaded"))
+        .collect::<anyhow::Result<_>>()?;
     let manifest_hash = attachment_manifest_hash(&chunk_hashes)?;
     request(
         http,
@@ -1815,29 +2027,17 @@ async fn send_attachment(
     .await?;
     let attachment = LocalAttachment {
         attachment_id: attachment_id.clone(),
-        filename,
-        mime: mime.into(),
-        plaintext_size,
-        file_key: STANDARD.encode(*key),
-        nonce_base: STANDARD.encode(nonce_base),
+        filename: upload.filename.clone(),
+        mime: upload.mime.clone(),
+        plaintext_size: upload.plaintext_size,
+        file_key: upload.file_key.clone(),
+        nonce_base: upload.nonce_base.clone(),
         chunk_hashes,
         manifest_hash,
     };
     validate_attachment_metadata(&attachment)?;
-    let encrypted_message = encode_attachment_message(&attachment)?;
-    let display = format!("[file] {}", attachment.filename);
-    queue_application_message(
-        local,
-        state_path,
-        password,
-        conversation_id,
-        &encrypted_message,
-        &display,
-        Some(attachment),
-    )
-    .await?;
-    flush_messages(http, local).await?;
-    save(state_path, password, local)?;
+    // Establish the long-lived lease before persisting an MLS message that points at the object.
+    // A crash after this point can safely retry the fixed client_message_id for 30 days.
     request(
         http,
         Method::POST,
@@ -1849,7 +2049,153 @@ async fn send_attachment(
         None,
     )
     .await?;
+    let encrypted_message = encode_attachment_message(&attachment)?;
+    let display = format!("[file] {}", attachment.filename);
+    queue_application_message(
+        local,
+        state_path,
+        password,
+        &upload.conversation_id,
+        QueuedApplication {
+            plaintext: &encrypted_message,
+            display_text: &display,
+            attachment: Some(attachment),
+            message_ids: Some((
+                upload.message_request_id.clone(),
+                upload.client_message_id.clone(),
+            )),
+        },
+    )
+    .await?;
+    flush_messages(http, local).await?;
+    save(state_path, password, local)?;
+    local
+        .state
+        .pending_attachment_uploads
+        .retain(|pending| pending.upload_request_id != upload_request_id);
+    save(state_path, password, local)?;
     Ok(attachment_id)
+}
+
+struct AttachmentSendOptions<'a> {
+    conversation_id: &'a str,
+    input_path: &'a Path,
+    mime: &'a str,
+    restart: bool,
+}
+
+async fn send_attachment(
+    http: &Client,
+    local: &mut LocalClient,
+    state_path: &Path,
+    password: &str,
+    options: AttachmentSendOptions<'_>,
+) -> anyhow::Result<String> {
+    let AttachmentSendOptions {
+        conversation_id,
+        input_path,
+        mime,
+        restart,
+    } = options;
+    ensure!(
+        !mime.is_empty() && mime.len() <= 127 && mime.bytes().all(|byte| byte.is_ascii_graphic()),
+        "invalid MIME type"
+    );
+    let canonical = fs::canonicalize(input_path)
+        .with_context(|| format!("resolve attachment {}", input_path.display()))?;
+    let source_path = canonical.to_string_lossy().into_owned();
+    if restart {
+        ensure!(
+            !local.state.pending_attachment_uploads.iter().any(|upload| {
+                upload.conversation_id == conversation_id
+                    && upload.source_path == source_path
+                    && upload_message_exists(&local.state, upload)
+            }),
+            "attachment message is already queued; run retry instead of --restart"
+        );
+        local.state.pending_attachment_uploads.retain(|upload| {
+            upload.conversation_id != conversation_id || upload.source_path != source_path
+        });
+        save(state_path, password, local)?;
+    }
+    if let Some(existing) = local
+        .state
+        .pending_attachment_uploads
+        .iter()
+        .find(|upload| {
+            upload.conversation_id == conversation_id && upload.source_path == source_path
+        })
+        .cloned()
+    {
+        ensure!(
+            existing.mime == mime,
+            "pending upload uses a different MIME type"
+        );
+        return resume_attachment_upload(
+            http,
+            local,
+            state_path,
+            password,
+            &existing.upload_request_id,
+        )
+        .await;
+    }
+    let filename = canonical
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .context("attachment path has no filename")?;
+    ensure!(
+        !filename.is_empty() && filename.len() <= 255 && !filename.chars().any(char::is_control),
+        "attachment filename is too long"
+    );
+    let (plaintext_size, source_sha256) = fingerprint_file(&canonical)?;
+    let chunk_count = plaintext_size.div_ceil(ATTACHMENT_CHUNK_BYTES as u64) as usize;
+    let mut raw_key = [0_u8; 32];
+    let mut nonce_base = [0_u8; 16];
+    OsRng.fill_bytes(&mut raw_key);
+    OsRng.fill_bytes(&mut nonce_base);
+    let upload_request_id = Uuid::new_v4().to_string();
+    local
+        .state
+        .pending_attachment_uploads
+        .push(PendingAttachmentUpload {
+            upload_request_id: upload_request_id.clone(),
+            message_request_id: Uuid::new_v4().to_string(),
+            client_message_id: Uuid::new_v4().to_string(),
+            conversation_id: conversation_id.into(),
+            source_path,
+            source_sha256,
+            filename,
+            mime: mime.into(),
+            plaintext_size,
+            file_key: STANDARD.encode(raw_key),
+            nonce_base: STANDARD.encode(nonce_base),
+            attachment_id: None,
+            chunk_hashes: vec![None; chunk_count],
+            created_at: chrono::Utc::now().timestamp(),
+        });
+    raw_key.zeroize();
+    nonce_base.zeroize();
+    save(state_path, password, local)?;
+    resume_attachment_upload(http, local, state_path, password, &upload_request_id).await
+}
+
+async fn retry_attachment_uploads(
+    http: &Client,
+    local: &mut LocalClient,
+    state_path: &Path,
+    password: &str,
+) -> anyhow::Result<usize> {
+    let pending: Vec<String> = local
+        .state
+        .pending_attachment_uploads
+        .iter()
+        .map(|upload| upload.upload_request_id.clone())
+        .collect();
+    for request_id in &pending {
+        resume_attachment_upload(http, local, state_path, password, request_id).await?;
+    }
+    Ok(pending.len())
 }
 
 struct TemporaryDownload {
@@ -2340,6 +2686,77 @@ fn validate_local_state(local: &LocalClient) -> anyhow::Result<()> {
             validate_attachment_metadata(attachment)?;
         }
     }
+    let mut upload_requests = BTreeSet::new();
+    let mut upload_sources = BTreeSet::new();
+    for upload in &local.state.pending_attachment_uploads {
+        Uuid::parse_str(&upload.upload_request_id)
+            .context("invalid attachment upload request id")?;
+        Uuid::parse_str(&upload.message_request_id)
+            .context("invalid attachment message request id")?;
+        Uuid::parse_str(&upload.client_message_id)
+            .context("invalid attachment client message id")?;
+        Uuid::parse_str(&upload.conversation_id).context("invalid attachment conversation id")?;
+        ensure!(
+            upload_requests.insert(&upload.upload_request_id),
+            "duplicate attachment upload request id"
+        );
+        ensure!(
+            upload_sources.insert((&upload.conversation_id, &upload.source_path)),
+            "duplicate pending attachment source"
+        );
+        ensure!(
+            !upload.source_path.is_empty(),
+            "attachment source path is empty"
+        );
+        ensure!(
+            upload.source_sha256.len() == 64
+                && upload
+                    .source_sha256
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit())
+                && upload.source_sha256.to_ascii_lowercase() == upload.source_sha256,
+            "invalid attachment source fingerprint"
+        );
+        ensure!(
+            upload.plaintext_size > 0 && upload.plaintext_size <= MAX_ATTACHMENT_BYTES,
+            "invalid pending attachment size"
+        );
+        ensure!(
+            !upload.filename.is_empty()
+                && upload.filename.len() <= 255
+                && !upload.filename.chars().any(char::is_control),
+            "invalid pending attachment filename"
+        );
+        ensure!(
+            !upload.mime.is_empty()
+                && upload.mime.len() <= 127
+                && upload.mime.bytes().all(|byte| byte.is_ascii_graphic()),
+            "invalid pending attachment MIME type"
+        );
+        ensure!(
+            upload.chunk_hashes.len()
+                == upload
+                    .plaintext_size
+                    .div_ceil(ATTACHMENT_CHUNK_BYTES as u64) as usize,
+            "invalid pending attachment chunk count"
+        );
+        for hash in upload.chunk_hashes.iter().flatten() {
+            ensure!(
+                hash.len() == 64
+                    && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    && hash.to_ascii_lowercase() == *hash,
+                "invalid pending attachment chunk hash"
+            );
+        }
+        ensure!(
+            STANDARD.decode(&upload.file_key)?.len() == 32
+                && STANDARD.decode(&upload.nonce_base)?.len() == 16,
+            "invalid pending attachment encryption material"
+        );
+        if let Some(attachment_id) = &upload.attachment_id {
+            Uuid::parse_str(attachment_id).context("invalid pending attachment id")?;
+        }
+    }
     for (account_id, alias) in &local.state.contact_aliases {
         Uuid::parse_str(account_id).context("invalid contact account id")?;
         ensure!(
@@ -2507,10 +2924,11 @@ fn print_status(local: &ClientState, path: &Path) {
         );
     }
     println!(
-        "outbox=key_packages:{}, commits:{}, messages:{}",
+        "outbox=key_packages:{}, commits:{}, messages:{}, attachment_uploads:{}",
         local.pending_key_packages.len(),
         local.pending_commits.len(),
-        local.pending_messages.len()
+        local.pending_messages.len(),
+        local.pending_attachment_uploads.len()
     );
 }
 
@@ -2593,7 +3011,7 @@ fn notification_requires_sync(text: &str) -> bool {
         .is_some_and(|kind| {
             matches!(
                 kind.as_str(),
-                "ready" | "events_available" | "resync_required"
+                "ready" | "events_available" | "resync_required" | "calls_changed"
             )
         })
 }
@@ -2927,6 +3345,7 @@ async fn main() -> anyhow::Result<()> {
                 pending_key_packages: Vec::new(),
                 pending_messages: Vec::new(),
                 pending_commits: Vec::new(),
+                pending_attachment_uploads: Vec::new(),
             },
         };
         save(&args.state, password, &mut local)?;
@@ -3327,6 +3746,118 @@ async fn main() -> anyhow::Result<()> {
             .await?;
             println!("group_renamed={conversation}");
         }
+        Command::CallStart { conversation } => {
+            let response = request(
+                &http,
+                Method::POST,
+                format!(
+                    "{}/v1/conversations/{conversation}/calls",
+                    local.state.server
+                ),
+                Some(&local.state.access_token),
+                Some(json!({"request_id": Uuid::new_v4()})),
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&response)?);
+        }
+        Command::CallStatus { conversation } => {
+            let response = request(
+                &http,
+                Method::GET,
+                format!(
+                    "{}/v1/conversations/{conversation}/calls",
+                    local.state.server
+                ),
+                Some(&local.state.access_token),
+                None,
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&response)?);
+        }
+        Command::CallJoin { call, output } => {
+            let response = request(
+                &http,
+                Method::POST,
+                format!("{}/v1/calls/{call}/join", local.state.server),
+                Some(&local.state.access_token),
+                None,
+            )
+            .await?;
+            let join: GroupCallJoin = serde_json::from_value(response)?;
+            ensure!(join.call.id == call, "server returned another call");
+            ensure!(
+                join.sframe_exporter_label == "SFrame 1.0 Base Key"
+                    && join.sframe_exporter_length == 16,
+                "server returned unsupported SFrame exporter parameters"
+            );
+            let context = STANDARD.decode(&join.sframe_exporter_context)?;
+            ensure!(context == call.as_bytes(), "invalid SFrame call context");
+            let group = load_group(&local, &join.call.conversation_id)?;
+            ensure!(
+                group.epoch().as_u64() == join.call.mls_epoch as u64,
+                "local MLS epoch is stale; run sync before joining the call"
+            );
+            let mut base_key = group.export_secret(
+                local.provider.crypto(),
+                &join.sframe_exporter_label,
+                &context,
+                join.sframe_exporter_length,
+            )?;
+            let (mut sframe_key, mut sframe_salt) =
+                derive_sframe_key_salt(&base_key, join.sframe_kid)?;
+            let mut bundle = CallJoinBundle {
+                version: 1,
+                call: join.call,
+                sfu_url: join.sfu_url,
+                sfu_token: join.sfu_token,
+                token_expires_at: join.token_expires_at,
+                sframe_exporter_label: join.sframe_exporter_label,
+                sframe_exporter_context: join.sframe_exporter_context,
+                sframe_exporter_length: join.sframe_exporter_length,
+                sframe_epoch_bits: join.sframe_epoch_bits,
+                sframe_sender_bits: join.sframe_sender_bits,
+                sframe_join_generation: join.sframe_join_generation,
+                sframe_sender_index: join.sframe_sender_index,
+                sframe_kid: join.sframe_kid,
+                sframe_cipher_suite: 0x0004,
+                sframe_base_key: STANDARD.encode(&base_key),
+                sframe_key: STANDARD.encode(sframe_key),
+                sframe_salt: STANDARD.encode(sframe_salt),
+            };
+            write_atomic(&output, &serde_json::to_vec_pretty(&bundle)?)?;
+            let token_expires_at = bundle.token_expires_at;
+            base_key.zeroize();
+            sframe_key.zeroize();
+            sframe_salt.zeroize();
+            bundle.sfu_token.zeroize();
+            bundle.sframe_base_key.zeroize();
+            bundle.sframe_key.zeroize();
+            bundle.sframe_salt.zeroize();
+            println!("call_join_bundle={}", output.display());
+            println!("expires_at={token_expires_at}");
+        }
+        Command::CallLeave { call } => {
+            request(
+                &http,
+                Method::POST,
+                format!("{}/v1/calls/{call}/leave", local.state.server),
+                Some(&local.state.access_token),
+                None,
+            )
+            .await?;
+            println!("call_left={call}");
+        }
+        Command::CallEnd { call } => {
+            request(
+                &http,
+                Method::POST,
+                format!("{}/v1/calls/{call}/end", local.state.server),
+                Some(&local.state.access_token),
+                None,
+            )
+            .await?;
+            println!("call_ended={call}");
+        }
         Command::RevokeDevice { device_id } => {
             request(
                 &http,
@@ -3571,6 +4102,7 @@ async fn main() -> anyhow::Result<()> {
             conversation,
             path,
             mime,
+            restart,
         } => {
             let received = do_sync(
                 &http,
@@ -3589,9 +4121,12 @@ async fn main() -> anyhow::Result<()> {
                 &mut local,
                 &args.state,
                 password,
-                &conversation,
-                &path,
-                &mime,
+                AttachmentSendOptions {
+                    conversation_id: &conversation,
+                    input_path: &path,
+                    mime: &mime,
+                    restart,
+                },
             )
             .await?;
             println!("attachment_sent={attachment_id}");
@@ -3625,7 +4160,11 @@ async fn main() -> anyhow::Result<()> {
         Command::Retry => {
             let (keys, commits, messages) = flush_all(&http, &mut local).await?;
             save(&args.state, password, &mut local)?;
-            println!("published={keys} commits={commits} messages={messages}");
+            let attachments =
+                retry_attachment_uploads(&http, &mut local, &args.state, password).await?;
+            println!(
+                "published={keys} commits={commits} messages={messages} attachments={attachments}"
+            );
         }
         Command::Watch => {
             realtime_loop(&http, &mut local, &args.state, password, None).await?;
@@ -3663,6 +4202,25 @@ async fn main() -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn sframe_rfc9605_aes128_gcm_key_derivation_vector() {
+        let base_key: Vec<u8> = (0_u8..16).collect();
+        let (key, salt) = derive_sframe_key_salt(&base_key, 0x123).unwrap();
+        assert_eq!(
+            key,
+            [
+                0xd3, 0x4f, 0x54, 0x7f, 0x4c, 0xa4, 0xf9, 0xa7, 0x44, 0x70, 0x06, 0xfe, 0x7f, 0xcb,
+                0xf7, 0x68,
+            ]
+        );
+        assert_eq!(
+            salt,
+            [
+                0x75, 0x23, 0x4e, 0xde, 0xfe, 0x07, 0x81, 0x90, 0x26, 0x75, 0x18, 0x16,
+            ]
+        );
+    }
+
     fn temporary_state() -> PathBuf {
         PathBuf::from(format!("/tmp/dodomls-cli-test-{}.state", Uuid::new_v4()))
     }
@@ -3699,6 +4257,7 @@ mod tests {
                 pending_key_packages: vec![],
                 pending_messages: vec![],
                 pending_commits: vec![],
+                pending_attachment_uploads: vec![],
             },
         }
     }
@@ -3739,6 +4298,59 @@ mod tests {
         fs::remove_file(rollback_guard_path(&path)).unwrap();
     }
 
+    #[test]
+    fn attachment_upload_progress_is_encrypted_persisted_and_source_bound() {
+        let path = temporary_state();
+        let source = temporary_state().with_extension("upload-source");
+        fs::write(&source, b"original attachment").unwrap();
+        let canonical = fs::canonicalize(&source).unwrap();
+        let (plaintext_size, source_sha256) = fingerprint_file(&canonical).unwrap();
+        let mut local = test_client();
+        let upload = PendingAttachmentUpload {
+            upload_request_id: Uuid::new_v4().to_string(),
+            message_request_id: Uuid::new_v4().to_string(),
+            client_message_id: Uuid::new_v4().to_string(),
+            conversation_id: Uuid::new_v4().to_string(),
+            source_path: canonical.to_string_lossy().into_owned(),
+            source_sha256,
+            filename: "source.bin".into(),
+            mime: "application/octet-stream".into(),
+            plaintext_size,
+            file_key: STANDARD.encode([19_u8; 32]),
+            nonce_base: STANDARD.encode([23_u8; 16]),
+            attachment_id: Some(Uuid::new_v4().to_string()),
+            chunk_hashes: vec![Some(sha256_hex(b"uploaded ciphertext"))],
+            created_at: chrono::Utc::now().timestamp(),
+        };
+        let upload_request_id = upload.upload_request_id.clone();
+        local.state.pending_attachment_uploads.push(upload);
+        save(&path, "state password", &mut local).unwrap();
+        let encrypted = fs::read(&path).unwrap();
+        assert!(!encrypted.windows(10).any(|value| value == b"source.bin"));
+        assert!(!encrypted.windows(32).any(|value| value == [19_u8; 32]));
+
+        let loaded = load(&path, "state password").unwrap();
+        let restored = loaded
+            .state
+            .pending_attachment_uploads
+            .iter()
+            .find(|pending| pending.upload_request_id == upload_request_id)
+            .unwrap();
+        assert!(restored.chunk_hashes[0].is_some());
+        assert!(verified_upload_source(restored).is_ok());
+        fs::write(&source, b"changed attachment").unwrap();
+        assert!(
+            verified_upload_source(restored)
+                .unwrap_err()
+                .to_string()
+                .contains("source changed")
+        );
+
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(rollback_guard_path(&path)).unwrap();
+        fs::remove_file(source).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn state_lock_rejects_a_second_writer() {
@@ -3766,6 +4378,7 @@ mod tests {
             r#"{"type":"events_available","server_seq":42}"#
         ));
         assert!(notification_requires_sync(r#"{"type":"resync_required"}"#));
+        assert!(notification_requires_sync(r#"{"type":"calls_changed"}"#));
         assert!(!notification_requires_sync(r#"{"type":"unknown"}"#));
         assert!(!notification_requires_sync("not-json"));
         assert_eq!(increase_backoff(1), 2);

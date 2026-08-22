@@ -1,0 +1,39 @@
+[package]
+name = "dodomls-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+base64 = "0.22"
+dodomls-domain = { path = "../crates/domain" }
+libfuzzer-sys = "0.4"
+openmls = "0.8.1"
+tls_codec = "0.4.2"
+
+[[bin]]
+name = "mls_message"
+path = "fuzz_targets/mls_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "key_package"
+path = "fuzz_targets/key_package.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "api_base64"
+path = "fuzz_targets/api_base64.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]

@@ -14,6 +14,7 @@ use rand::rngs::OsRng;
 use reqwest::{Client, Method};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs,
@@ -184,6 +185,10 @@ fn string(value: &Value, field: &str) -> anyhow::Result<String> {
         .and_then(Value::as_str)
         .map(str::to_owned)
         .with_context(|| format!("missing {field}"))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 async fn register(client: &Client, server: &str, name: &str) -> anyhow::Result<Device> {
@@ -401,6 +406,44 @@ async fn main() -> anyhow::Result<()> {
         "conversation={conversation_id}\nBob decrypted: {}",
         String::from_utf8(plaintext)?
     );
+    let attachment_ciphertext = vec![0x5a_u8; 32 + 16];
+    let chunk_digest = Sha256::digest(&attachment_ciphertext);
+    let chunk_hash = hex(&chunk_digest);
+    let manifest_hash = hex(&Sha256::digest(chunk_digest));
+    let attachment = request(
+        &client,
+        Method::POST,
+        format!("{server}/v1/conversations/{conversation_id}/attachments"),
+        Some(&alice.token),
+        Some(json!({
+            "request_id": Uuid::new_v4(),
+            "plaintext_size": 32,
+            "ciphertext_size": attachment_ciphertext.len(),
+            "chunk_count": 1
+        })),
+    )
+    .await?;
+    let attachment_id = string(&attachment, "attachment_id")?;
+    let upload = client
+        .put(format!("{server}/v1/attachments/{attachment_id}/chunks/0"))
+        .bearer_auth(&alice.token)
+        .header("x-chunk-sha256", &chunk_hash)
+        .body(attachment_ciphertext)
+        .send()
+        .await?;
+    anyhow::ensure!(upload.status().is_success(), "attachment upload failed");
+    request(
+        &client,
+        Method::POST,
+        format!("{server}/v1/attachments/{attachment_id}/complete"),
+        Some(&alice.token),
+        Some(json!({
+            "chunk_hashes": [chunk_hash],
+            "manifest_hash": manifest_hash
+        })),
+    )
+    .await?;
+    println!("attachment={attachment_id}");
     Ok(())
 }
 

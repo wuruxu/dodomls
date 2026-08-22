@@ -25,14 +25,16 @@ MLS wire messages and routing metadata; MLS group secrets and plaintext stay in 
   KeyPackage references and leaf indices; Welcome routing; atomic ACL/epoch/event updates.
 - Private application-message syntax/group/epoch checks, idempotent submission.
 - End-to-end encrypted attachments up to 500 MiB with 4 MiB independently authenticated chunks,
-  idempotent upload, manifest verification, conversation-scoped download authorization and expiry.
+  durable resumable/idempotent upload, source-change detection, manifest verification,
+  conversation-scoped download authorization and expiry.
 - Per-conversation `group_seq`, global `server_seq`, offline pull, ACK and WebSocket notification.
 - SQLite WAL/FULL synchronous mode and strict schema.
 - Per-source-IP and per-account request limits, with stricter account-creation/authentication
   buckets and trusted reverse-proxy handling.
 - Prometheus metrics, 30-day ciphertext retention, ACK-aware Commit/Welcome cleanup, expired
   authentication record cleanup and periodic passive WAL checkpoints.
-- Consistent SQLite snapshot creation, offline integrity verification and atomic restore tooling.
+- Consistent SQLite+attachment backup bundles with backup leases, offline hash/inventory
+  verification and atomic state-directory restore; legacy database-only snapshots remain supported.
 - Argon2id + XChaCha20-Poly1305 encrypted OpenMLS provider/group/signer persistence with `0600`
   state files and atomic replacement.
 - A persistent `dodomls-cli` with automatic session renewal, cross-process file locking, durable
@@ -43,6 +45,8 @@ MLS wire messages and routing metadata; MLS group secrets and plaintext stay in 
 - Complete device lifecycle jobs for new-device fan-out, revoked/stale-device removal and rejoin;
   real MLS Add/Remove Commits, Welcome-confirmed completion, retry progress and local stale-secret
   replacement.
+- LiveKit-backed group-call control with device-bound short-lived SFU tokens, MLS epoch-driven
+  SFrame key rotation, RFC 9605 AES-128-GCM key/salt derivation and reconnect-safe KIDs.
 - Persistent account security events and authenticated, idempotent UUID login-secret rotation.
 - Passphrase-protected state backup, offline verification, atomic restore, passphrase re-encryption,
   v1-to-v2 migration and authenticated generation rollback detection.
@@ -51,7 +55,8 @@ MLS wire messages and routing metadata; MLS group secrets and plaintext stay in 
 - Real OpenMLS 0.8.1 smoke and HTTP end-to-end demos, including destruction and reload of Bob's
   in-memory state before decryption.
 - A process-level release gate covering the real MLS HTTP flow, forced server termination, WAL
-  recovery, consistent backup/restore, log-secret scanning, router policy and concurrency tests.
+  recovery, deterministic Commit/Welcome/ACL/attachment transaction crash points, consistent
+  backup/restore, log-secret scanning, router policy and concurrency tests.
 - Cargo-fuzz entry points, an HTTP/WebSocket load driver, a 500-account/3000-device storage-model
   test, hashed security audit events and a Caddy automatic-TLS deployment template.
 
@@ -158,6 +163,14 @@ different bytes are rejected. Completed referenced objects expire after 30 days.
 unreferenced uploads expire after one day. Set `ATTACHMENT_DIR` to a private, persistent filesystem
 location and include both that directory and the SQLite snapshot in the deployment backup plan.
 
+Before contacting the server, `send-file` stores a durable upload task inside the encrypted client
+state. The task contains fixed create/message idempotency IDs, encryption material, a SHA-256 source
+fingerprint and per-chunk progress. Progress is saved after every accepted chunk. Repeat the same
+`send-file` command or run `retry` after a disconnect, process termination or lost response; already
+accepted chunks are verified and skipped. If the source file changed, continuation is refused to
+prevent mixing two files under one key. Restore the original bytes or pass `--restart` to discard
+the local checkpoint and start a new encrypted upload session.
+
 ### Username, TOTP and contacts
 
 UUID remains the login identifier. A username is public discovery/display metadata and must be
@@ -238,23 +251,37 @@ that was a member at that Commit has ACKed past it. It also expires stale challe
 membership intents and KeyPackages, then performs a passive WAL checkpoint. Configure
 `MESSAGE_RETENTION_DAYS`, `WELCOME_RETENTION_DAYS`, and `MAINTENANCE_INTERVAL_SECONDS`.
 
-Create and verify a consistent SQLite snapshot while the server is running:
+Create a consistent database-and-attachment backup while the server is running. The command takes
+a SQLite snapshot under a short-lived backup lease, copies exactly the chunks referenced by that
+snapshot, verifies every size/hash and publishes the directory only after writing its versioned
+manifest:
 
 ```bash
 cargo run -p dodomls-storage --bin dodomls-db -- backup \
-  --database-url "$DATABASE_URL" --output /secure-backups/dodomls-2026-08-21.db
+  --database-url "$DATABASE_URL" --attachment-dir "$ATTACHMENT_DIR" \
+  --output /secure-backups/dodomls-2026-08-21.bundle
 cargo run -p dodomls-storage --bin dodomls-db -- verify \
-  --input /secure-backups/dodomls-2026-08-21.db
+  --input /secure-backups/dodomls-2026-08-21.bundle
 ```
 
-Restore only while the server is stopped. The command verifies the snapshot, writes a private
-`0600` temporary file, fsyncs it, removes stale WAL/SHM sidecars during replacement and installs it
-atomically. It refuses to overwrite unless `--replace` is explicit:
+Verification rejects SQLite corruption, foreign-key violations, a changed database, missing or
+modified chunks, manifest/database disagreement, symlinks and untracked files. Restore only while
+the server is stopped. A bundle is restored as one state directory, so `database.db` and
+`attachments/` are installed together by a directory rename (or an atomic directory exchange on
+Linux when `--replace` is used):
 
 ```bash
 cargo run -p dodomls-storage --bin dodomls-db -- restore \
-  --input /secure-backups/dodomls-2026-08-21.db --output dodomls.db --replace
+  --input /secure-backups/dodomls-2026-08-21.bundle \
+  --output /var/lib/dodomls/current --replace
+
+export DATABASE_URL='sqlite:///var/lib/dodomls/current/database.db'
+export ATTACHMENT_DIR='/var/lib/dodomls/current/attachments'
 ```
+
+The tool refuses replacement without `--replace`. Omitting `--attachment-dir` from `backup` keeps
+the legacy standalone SQLite snapshot mode; file input to `verify`/`restore` is handled in that
+legacy mode and does not contain attachments.
 
 Security-sensitive mutations emit structured events on the `dodomls_audit` tracing target.
 Account, device and conversation identifiers are represented by short SHA-256-derived subjects;
@@ -277,6 +304,54 @@ caddy run --config deploy/Caddyfile
 
 Keep the Rust server bound to loopback and set `TRUSTED_PROXY_IPS=127.0.0.1,::1`. Restrict
 `/metrics` at the firewall or monitoring network; its values contain aggregate operational state.
+
+### MLS/SFrame group calls
+
+Group calling uses an external LiveKit deployment as the SFU. Configure all three variables; the
+API secret stays only on the DodoMLS server and is used to mint five-minute room-join tokens:
+
+```bash
+export LIVEKIT_URL='wss://sfu.example.com'
+export LIVEKIT_API_KEY='<livekit-api-key>'
+export LIVEKIT_API_SECRET='<at-least-32-byte-livekit-api-secret>'
+```
+
+The SFU receives media routing metadata but not the SFrame key. Start a call, then create a private
+handoff file for a LiveKit media client:
+
+```bash
+cargo run -p dodomls-cli -- --state alice.state call-start \
+  --conversation '<conversation-id>'
+cargo run -p dodomls-cli -- --state alice.state call-status \
+  --conversation '<conversation-id>'
+cargo run -p dodomls-cli -- --state alice.state call-join \
+  --call '<call-id>' --output ./call-join.private.json
+
+# When finished:
+cargo run -p dodomls-cli -- --state alice.state call-leave --call '<call-id>'
+cargo run -p dodomls-cli -- --state alice.state call-end --call '<call-id>'
+```
+
+`call-join.private.json` is written atomically with mode `0600`. It contains the short-lived
+LiveKit token plus the RFC 9605 SFrame base key, AES-128-GCM key/salt, KID and exporter parameters.
+Treat it as ephemeral key material and delete it after handing it to the media process. The media
+client must increment CTR monotonically for each KID and reject replayed frames.
+
+The MLS exporter label is `SFrame 1.0 Base Key`; the call UUID is used as exporter context so two
+calls in one MLS epoch cannot reuse a base key. The KID encodes a 12-bit sender leaf, 16 low epoch
+bits and a server-persisted reconnect generation. Every accepted membership Commit advances the
+active call's MLS epoch and key generation in the same SQLite transaction. Clients must process
+that Commit, discard encryption keys for the old epoch, and request a new join bundle before
+publishing more media. Removed members cannot derive the new epoch key even if their previous SFU
+connection survives until its short token expires.
+
+Call start/end and MLS-driven key changes emit a `calls_changed` WebSocket wakeup. As with message
+notifications, clients treat it only as a hint and fetch the authoritative active-call state over
+HTTPS.
+
+The CLI currently provides the authenticated SFU/SFrame handoff, not camera capture or a graphical
+call interface. A LiveKit-compatible WebRTC media client consumes the handoff and applies SFrame
+before publishing encoded audio/video frames.
 
 ### Conversation metadata, local history and unread messages
 
@@ -419,11 +494,19 @@ not be deleted or copied manually; use `state backup` and `state restore` to mov
 
 The same release gate runs in GitHub Actions. It performs formatting and lint checks, all tests,
 the real Alice/Bob MLS HTTP exchange, a bounded load smoke, secret-log scanning, a forced `SIGKILL`
-and restart, SQLite WAL recovery, backup verification, restore and a second restart:
+and restart, SQLite WAL recovery, backup verification, restore and a second restart. It also builds
+the server with the test-only `fault-injection` feature and terminates a fresh process at six named
+transaction points: after Commit event, ACL and Welcome writes, after Commit transaction commit,
+and before/after attachment-completion commit. Every case is checked offline and must complete a
+new MLS+attachment flow after restart:
 
 ```bash
 scripts/release-gate.sh
 ```
+
+Fault injection is absent from normal server builds. A dedicated test build accepts one exact
+crash point through `DODOMLS_FAULT_CRASH_AT`; it is intended only for the release gate and isolated
+test databases.
 
 Run a larger HTTP profile, or authenticated WebSocket connection profile. Increase/disable the
 account limit only in an isolated test deployment when opening thousands of sockets with one

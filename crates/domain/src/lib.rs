@@ -428,6 +428,39 @@ pub struct AcceptedEvent {
     pub duplicate: bool,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct StartGroupCallRequest {
+    pub request_id: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, sqlx::FromRow)]
+pub struct GroupCallView {
+    pub id: String,
+    pub conversation_id: String,
+    pub state: String,
+    pub started_by_device_id: String,
+    pub mls_epoch: i64,
+    pub key_generation: i64,
+    pub created_at: i64,
+    pub ended_at: Option<i64>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct GroupCallJoin {
+    pub call: GroupCallView,
+    pub sfu_url: String,
+    pub sfu_token: String,
+    pub token_expires_at: i64,
+    pub sframe_exporter_label: String,
+    pub sframe_exporter_context: String,
+    pub sframe_exporter_length: usize,
+    pub sframe_epoch_bits: u8,
+    pub sframe_sender_bits: u8,
+    pub sframe_join_generation: i64,
+    pub sframe_sender_index: i64,
+    pub sframe_kid: u64,
+}
+
 #[derive(Debug, Serialize, sqlx::FromRow)]
 pub struct EventView {
     pub server_seq: i64,
@@ -463,6 +496,7 @@ pub struct AckRequest {
 
 #[derive(Debug, Deserialize)]
 pub struct CreateAttachmentRequest {
+    pub request_id: String,
     pub plaintext_size: u64,
     pub ciphertext_size: u64,
     pub chunk_count: u32,
