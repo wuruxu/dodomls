@@ -7,13 +7,20 @@ MLS wire messages and routing metadata; MLS group secrets and plaintext stay in 
 
 - One-time UUID account creation page with an inline QR code.
 - HMAC-hashed account UUIDs (the UUID is never stored verbatim).
-- Ed25519 challenge-response device enrollment/login and rotating bearer sessions.
-- Device listing and revocation.
+- Ed25519 challenge-response UUID login, optional six-digit TOTP with encrypted server-side
+  secrets and one-use recovery codes, and rotating bearer sessions.
+- Globally unique usernames, device listing/revocation and a hard limit of six active devices per
+  account.
+- A transactionally enforced service capacity of 500 registered accounts.
+- Server-side contacts with remarks, deletion and bidirectional block enforcement.
 - One-time KeyPackage upload and atomic claim, including TLS decoding, signature/lifetime checks,
   BasicCredential/device binding, stable device MLS signing-key binding, and claim-time revalidation.
 - Automatic per-device KeyPackage inventory replenishment, authenticated inventory reporting and
   periodic expiry cleanup with in-flight membership-intent protection.
-- Direct/group conversations, single-owner membership intents, epoch conflict handling.
+- Idempotent direct conversations (one per account pair), named groups, member/owner presentation,
+  conversation summaries with last event and per-device unread cursors.
+- Group membership intents, epoch conflict handling and hard limits of 500 accounts / 3,000 active
+  devices per conversation.
 - Public Commit syntax/group/epoch checks; by-value Add/Remove proposal validation against locked
   KeyPackage references and leaf indices; Welcome routing; atomic ACL/epoch/event updates.
 - Private application-message syntax/group/epoch checks, idempotent submission.
@@ -31,14 +38,20 @@ MLS wire messages and routing metadata; MLS group secrets and plaintext stay in 
   text chat.
 - Authenticated WebSocket wakeups with heartbeat detection, bounded exponential reconnect,
   periodic session renewal and cursor-based catch-up after disconnects or server restarts.
-- Member/leaf inspection, multi-device account removal, real MLS Remove Commits, durable revoked-
-  device removal requests and local group-secret deletion after eviction.
+- Complete device lifecycle jobs for new-device fan-out, revoked/stale-device removal and rejoin;
+  real MLS Add/Remove Commits, Welcome-confirmed completion, retry progress and local stale-secret
+  replacement.
+- Persistent account security events and authenticated, idempotent UUID login-secret rotation.
 - Passphrase-protected state backup, offline verification, atomic restore, passphrase re-encryption,
   v1-to-v2 migration and authenticated generation rollback detection.
 - Encrypted local message history, per-account contact aliases, conversation display names and
   per-conversation unread counters; none of this local metadata is uploaded.
 - Real OpenMLS 0.8.1 smoke and HTTP end-to-end demos, including destruction and reload of Bob's
   in-memory state before decryption.
+- A process-level release gate covering the real MLS HTTP flow, forced server termination, WAL
+  recovery, consistent backup/restore, log-secret scanning, router policy and concurrency tests.
+- Cargo-fuzz entry points, an HTTP/WebSocket load driver, a 500-account/3000-device storage-model
+  test, hashed security audit events and a Caddy automatic-TLS deployment template.
 
 ## Run
 
@@ -46,6 +59,7 @@ The application expects TLS to terminate at a reverse proxy in real deployments.
 
 ```bash
 export ACCOUNT_PEPPER='replace-with-at-least-32-random-bytes'
+export TOTP_ENCRYPTION_KEY="$(openssl rand -base64 32)"
 export DATABASE_URL='sqlite://dodomls.db'
 cargo run -p dodomls-server
 ```
@@ -89,7 +103,11 @@ cargo run -p dodomls-cli -- --state alice.state init \
   --account-uuid '<account-uuid>' --device-name 'Alice laptop'
 
 cargo run -p dodomls-cli -- --state alice.state status
-cargo run -p dodomls-cli -- --state alice.state create --kind direct
+cargo run -p dodomls-cli -- --state alice.state set-username --username alice
+cargo run -p dodomls-cli -- --state alice.state add-contact \
+  --username bob --remark 'Bob'
+cargo run -p dodomls-cli -- --state alice.state create \
+  --kind direct --username bob
 
 # The target user obtains their public account_id from `status`.
 cargo run -p dodomls-cli -- --state alice.state invite \
@@ -115,6 +133,37 @@ rotates or re-establishes its session. MLS state changes and outbound wire messa
 to disk before submission, so an interrupted operation can be retried with the original
 idempotency identifier. Do not lose either the account UUID, state file, or state password: all
 three have different recovery roles, and this Alpha has no account-recovery service.
+
+### Username, TOTP and contacts
+
+UUID remains the login identifier. A username is public discovery/display metadata and must be
+3–32 lowercase ASCII letters, digits or underscores; it is globally unique. A previous username
+is reserved to its former account for 30 days after a rename.
+
+```bash
+cargo run -p dodomls-cli -- --state alice.state profile
+cargo run -p dodomls-cli -- --state alice.state set-username --username alice_1
+
+# Scan the printed otpauth URI/QR payload, then confirm one current six-digit code.
+cargo run -p dodomls-cli -- --state alice.state totp-setup
+cargo run -p dodomls-cli -- --state alice.state totp-confirm --code 123456
+
+# Store the printed recovery codes offline. Future UUID logins read one of these variables.
+export DODOMLS_TOTP_CODE=123456
+# Or, only when the authenticator is unavailable:
+export DODOMLS_TOTP_RECOVERY_CODE='<one-use-recovery-code>'
+
+cargo run -p dodomls-cli -- --state alice.state contacts
+cargo run -p dodomls-cli -- --state alice.state update-contact \
+  --username bob --remark 'Work'
+cargo run -p dodomls-cli -- --state alice.state delete-contact --username bob
+cargo run -p dodomls-cli -- --state alice.state block-contact --username spammer
+```
+
+TOTP uses a 30-second period and accepts only a narrow clock-skew window. Five failed attempts lock
+verification for five minutes. Disabling TOTP accepts either a current code or an unused recovery
+code and revokes all sessions. Keep `TOTP_ENCRYPTION_KEY` stable and backed up: losing it makes
+enabled TOTP secrets unusable.
 
 ### Automatic KeyPackage inventory
 
@@ -183,7 +232,40 @@ cargo run -p dodomls-storage --bin dodomls-db -- restore \
   --input /secure-backups/dodomls-2026-08-21.db --output dodomls.db --replace
 ```
 
-### Local history, names and unread messages
+Security-sensitive mutations emit structured events on the `dodomls_audit` tracing target.
+Account, device and conversation identifiers are represented by short SHA-256-derived subjects;
+UUID account secrets, bearer/refresh tokens, signatures and request bodies are never included.
+
+### TLS deployment
+
+[`deploy/Caddyfile`](deploy/Caddyfile) terminates TLS with automatic certificate renewal, limits
+request bodies, strips the server banner and adds HSTS, CSP, permissions and browser security
+headers. Copy [`deploy/dodomls.env.example`](deploy/dodomls.env.example) to a root-readable secret
+environment file, replace its pepper and set the public domain for Caddy:
+
+```bash
+export DODOMLS_DOMAIN='chat.example.com'
+export ACME_EMAIL='ops@example.com'
+export DODOMLS_UPSTREAM='127.0.0.1:8080'
+caddy validate --config deploy/Caddyfile
+caddy run --config deploy/Caddyfile
+```
+
+Keep the Rust server bound to loopback and set `TRUSTED_PROXY_IPS=127.0.0.1,::1`. Restrict
+`/metrics` at the firewall or monitoring network; its values contain aggregate operational state.
+
+### Conversation metadata, local history and unread messages
+
+`conversations` asks the server for the authoritative name, direct/group type, active members,
+group owner, last event and this device's read/unread cursor. `rename-group` is owner-only. Use
+`local-conversations` for the encrypted offline-only view.
+
+```bash
+cargo run -p dodomls-cli -- --state alice.state conversations
+cargo run -p dodomls-cli -- --state alice.state rename-group \
+  --conversation '<conversation-id>' --name 'Family'
+cargo run -p dodomls-cli -- --state alice.state local-conversations
+```
 
 Message plaintext history is stored only inside the passphrase-encrypted client state. Incoming
 and outgoing messages are recorded, queued outgoing messages show as `pending`, and each
@@ -191,8 +273,8 @@ conversation retains its newest 10,000 messages. These commands are local and wo
 server connection:
 
 ```bash
-# List active/archived conversations with local names, unread counts and history sizes.
-cargo run -p dodomls-cli -- --state alice.state conversations
+# List active/archived local conversations with local names, unread counts and history sizes.
+cargo run -p dodomls-cli -- --state alice.state local-conversations
 
 # Show the newest 50 messages (up to 1,000) and mark this conversation as read.
 cargo run -p dodomls-cli -- --state alice.state history \
@@ -209,7 +291,7 @@ cargo run -p dodomls-cli -- --state alice.state clear-conversation-name \
 # One alias applies to every device belonging to that account.
 cargo run -p dodomls-cli -- --state alice.state set-alias \
   --account-id '<account-id>' --alias 'Bob'
-cargo run -p dodomls-cli -- --state alice.state contacts
+cargo run -p dodomls-cli -- --state alice.state local-aliases
 cargo run -p dodomls-cli -- --state alice.state remove-alias \
   --account-id '<account-id>'
 ```
@@ -238,6 +320,16 @@ cargo run -p dodomls-cli -- --state current-device.state revoke-device \
 # A conversation owner can inspect and execute the resulting MLS removal work.
 cargo run -p dodomls-cli -- --state owner.state removal-requests
 cargo run -p dodomls-cli -- --state owner.state remove-revoked
+
+# Inspect account-visible progress and owner work. Normal sync/watch/chat processes this work too.
+cargo run -p dodomls-cli -- --state alice.state device-lifecycle
+cargo run -p dodomls-cli -- --state owner.state lifecycle-requests
+cargo run -p dodomls-cli -- --state owner.state process-lifecycle
+
+# Inspect security events and rotate the UUID login secret.
+cargo run -p dodomls-cli -- --state alice.state security-events
+export DODOMLS_NEW_ACCOUNT_UUID="$(uuidgen)"
+cargo run -p dodomls-cli -- --state alice.state rotate-uuid
 ```
 
 Revocation immediately invalidates that device's sessions and creates one durable removal request
@@ -245,6 +337,19 @@ for every group in which it is still active. It does not let the server manufact
 an authenticated owner device generates and submits the real Remove Commit. `watch` and `chat`
 surface new removal work. When an active device receives a Commit that evicts itself, the CLI marks
 the group inactive and deletes its persisted OpenMLS group secrets.
+
+Registering a new device creates one idempotent Add job for every active conversation, up to 500.
+An online owner installation executes those jobs during normal `sync`, `watch` or `chat`; the new
+device remains unable to send or pull conversation ciphertext until it imports and ACKs every
+Welcome. Job failures are isolated per conversation and remain visible/retryable.
+
+An active device that has not authenticated for 30 days is eligible for the stale-device flow only
+when another healthy device of the same account is already present in every affected conversation.
+The server then sets `delivery_blocked`, requests MLS removal, and creates rejoin jobs after removal.
+The three device signals have deliberately different meanings: `token_revoked` invalidates login
+sessions, `delivery_blocked` stops ciphertext traffic, and `mls_removed` confirms completion of all
+required Remove Commits. UUID rotation retains the current session, revokes other sessions, never
+stores either UUID verbatim, and records a security event.
 
 ### Encrypted state backup and recovery
 
@@ -288,10 +393,37 @@ not be deleted or copied manually; use `state backup` and `state restore` to mov
 
 ## Verify
 
+The same release gate runs in GitHub Actions. It performs formatting and lint checks, all tests,
+the real Alice/Bob MLS HTTP exchange, a bounded load smoke, secret-log scanning, a forced `SIGKILL`
+and restart, SQLite WAL recovery, backup verification, restore and a second restart:
+
 ```bash
-cargo fmt --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+scripts/release-gate.sh
+```
+
+Run a larger HTTP profile, or authenticated WebSocket connection profile. Increase/disable the
+account limit only in an isolated test deployment when opening thousands of sockets with one
+token:
+
+```bash
+cargo run -p dodomls-load-test -- \
+  --server http://127.0.0.1:8080 --requests 10000 --concurrency 200
+
+export DODOMLS_ACCESS_TOKEN='<isolated-test-device-token>'
+cargo run -p dodomls-load-test -- \
+  --server http://127.0.0.1:8080 --requests 1000 --concurrency 200 \
+  --websocket-connections 2000
+```
+
+Protocol decoders have standalone libFuzzer entry points. Fuzz runs are intentionally separate
+from the deterministic release gate; the manual GitHub Actions workflow runs each target for 30
+seconds:
+
+```bash
+cargo install cargo-fuzz --locked
+cargo fuzz run mls_message --fuzz-dir fuzz
+cargo fuzz run key_package --fuzz-dir fuzz
+cargo fuzz run api_base64 --fuzz-dir fuzz
 ```
 
 ## Protocol rules
@@ -309,11 +441,10 @@ cargo test --workspace
 ## Alpha limitations
 
 This is an executable vertical-slice Alpha, not a production release. Before Internet exposure it
-still needs TLS deployment configuration, contact discovery/naming,
-automatic owner-policy execution for revoked-device removal, protobuf-generated control-plane
-bindings, multi-replica distributed rate limiting, fuzzing, load testing and an external security
-review. The CLI is usable for the implemented text-chat flow, but is not a polished desktop/mobile
-client.
+still needs environment-specific TLS/firewall validation, protobuf-generated control-plane bindings,
+multi-replica distributed rate limiting, sustained capacity testing, MLS cross-implementation
+interoperability and an external security review. The CLI is usable for the implemented text-chat
+flow, but is not a polished desktop/mobile client.
 
 Attachments, history transfer, GUI clients, mobile clients, federation and calls are intentionally
 out of scope.

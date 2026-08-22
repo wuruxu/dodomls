@@ -270,7 +270,7 @@ async fn main() -> anyhow::Result<()> {
         Method::POST,
         format!("{server}/v1/conversations"),
         Some(&alice.token),
-        Some(json!({"kind":"direct"})),
+        Some(json!({"kind":"group","name":"MLS HTTP demo"})),
     )
     .await?;
     let conversation_id = string(&conversation, "id")?;

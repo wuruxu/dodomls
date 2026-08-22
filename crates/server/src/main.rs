@@ -6,14 +6,18 @@ use axum::{
         ConnectInfo, Path, Query, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
-    http::{HeaderMap, Request, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Request, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, patch, post},
 };
 use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
+use chacha20poly1305::{
+    XChaCha20Poly1305, XNonce,
+    aead::{Aead, KeyInit},
 };
 use clap::Parser;
 use dodomls_domain::*;
@@ -24,6 +28,7 @@ use openmls::prelude::*;
 use openmls_rust_crypto::OpenMlsRustCrypto;
 use qrcode::{QrCode, render::svg};
 use rand::{RngCore, rngs::OsRng};
+use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use sqlx::{Row, SqlitePool};
 use std::{
@@ -36,11 +41,17 @@ use std::{
 };
 use tls_codec::{Deserialize as _, TlsDeserialize, TlsSize, VLBytes};
 use tokio::sync::broadcast;
-use tower_http::{limit::RequestBodyLimitLayer, trace::TraceLayer};
+use tower_http::{
+    limit::RequestBodyLimitLayer,
+    request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer},
+    trace::TraceLayer,
+};
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
+use zeroize::Zeroize;
 
 type HmacSha256 = Hmac<Sha256>;
+type HmacSha1 = Hmac<Sha1>;
 
 #[derive(Parser, Debug)]
 struct Config {
@@ -50,6 +61,8 @@ struct Config {
     database_url: String,
     #[arg(long, env = "ACCOUNT_PEPPER")]
     account_pepper: String,
+    #[arg(long, env = "TOTP_ENCRYPTION_KEY")]
+    totp_encryption_key: String,
     #[arg(long, env = "MAINTENANCE_INTERVAL_SECONDS", default_value_t = 300)]
     maintenance_interval_seconds: u64,
     #[arg(long, env = "MESSAGE_RETENTION_DAYS", default_value_t = 30)]
@@ -74,6 +87,7 @@ struct AppState {
     metrics: Arc<Metrics>,
     account_rate_limit_per_minute: u64,
     trusted_proxy_ips: Arc<HashSet<IpAddr>>,
+    totp_encryption_key: Arc<[u8; 32]>,
 }
 
 #[derive(Default)]
@@ -146,6 +160,9 @@ struct CleanupReport {
     application_events: u64,
     acknowledged_commits: u64,
     stale_intents: u64,
+    expired_username_reservations: u64,
+    stale_devices: u64,
+    failed_lifecycle_jobs: u64,
     wal_busy: i64,
     wal_log_pages: i64,
     wal_checkpointed_pages: i64,
@@ -160,6 +177,9 @@ impl CleanupReport {
             + self.application_events
             + self.acknowledged_commits
             + self.stale_intents
+            + self.expired_username_reservations
+            + self.stale_devices
+            + self.failed_lifecycle_jobs
     }
 }
 
@@ -175,6 +195,11 @@ async fn main() -> anyhow::Result<()> {
     if config.account_pepper.len() < 32 {
         anyhow::bail!("ACCOUNT_PEPPER must contain at least 32 bytes");
     }
+    let totp_encryption_key: [u8; 32] = STANDARD
+        .decode(&config.totp_encryption_key)
+        .context("TOTP_ENCRYPTION_KEY must be base64")?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("TOTP_ENCRYPTION_KEY must decode to exactly 32 bytes"))?;
     let pool = dodomls_storage::connect(&config.database_url).await?;
     let (notifications, _) = broadcast::channel(1024);
     let state = AppState {
@@ -186,6 +211,7 @@ async fn main() -> anyhow::Result<()> {
         metrics: Arc::default(),
         account_rate_limit_per_minute: config.account_rate_limit_per_minute,
         trusted_proxy_ips: Arc::new(config.trusted_proxy_ips.into_iter().collect()),
+        totp_encryption_key: Arc::new(totp_encryption_key),
     };
     let cleanup_pool = state.pool.clone();
     let cleanup_metrics = state.metrics.clone();
@@ -251,13 +277,43 @@ fn router(state: AppState, ip_rate_limit_per_minute: u64) -> Router {
         .route("/v1/auth/uuid/challenge", post(create_challenge))
         .route("/v1/auth/uuid/complete", post(complete_login))
         .route("/v1/session/refresh", post(refresh_session))
+        .route(
+            "/v1/account/profile",
+            get(account_profile).patch(set_username),
+        )
+        .route("/v1/account/totp/setup", post(setup_totp))
+        .route("/v1/account/totp/confirm", post(confirm_totp))
+        .route("/v1/account/totp/disable", post(disable_totp))
+        .route("/v1/account/uuid/rotate", post(rotate_account_uuid))
+        .route("/v1/account/security-events", get(list_security_events))
+        .route("/v1/contacts", get(list_contacts).post(add_contact))
+        .route(
+            "/v1/contacts/{username}",
+            patch(update_contact).delete(delete_contact),
+        )
+        .route("/v1/contacts/{username}/block", post(block_contact))
         .route("/v1/devices", get(list_devices))
         .route("/v1/devices/{device_id}", delete(revoke_device))
+        .route("/v1/device-lifecycle/jobs", get(list_own_lifecycle_jobs))
+        .route(
+            "/v1/device-lifecycle/requests",
+            get(list_actionable_lifecycle_jobs),
+        )
+        .route(
+            "/v1/device-lifecycle/jobs/{id}",
+            patch(update_lifecycle_job),
+        )
         .route("/v1/key-packages/batch", post(upload_key_packages))
         .route("/v1/key-packages/inventory", get(key_package_inventory))
         .route("/v1/key-packages/claim", post(claim_key_packages))
-        .route("/v1/conversations", post(create_conversation))
-        .route("/v1/conversations/{id}/state", get(conversation_state))
+        .route(
+            "/v1/conversations",
+            get(list_conversations).post(create_conversation),
+        )
+        .route(
+            "/v1/conversations/{id}/state",
+            get(conversation_state).patch(update_conversation),
+        )
         .route("/v1/conversations/{id}/members", get(list_members))
         .route(
             "/v1/conversations/{id}/membership-intents",
@@ -269,13 +325,19 @@ fn router(state: AppState, ip_rate_limit_per_minute: u64) -> Router {
         .route("/v1/welcomes/{id}/ack", post(ack_welcome))
         .route("/v1/events", get(list_events))
         .route("/v1/events/ack", post(ack_events))
+        .route("/v1/conversations/{id}/ack", post(ack_conversation))
         .route(
             "/v1/membership-removal-requests",
             get(list_membership_removal_requests),
         )
         .route("/v1/realtime", get(realtime))
         .layer(RequestBodyLimitLayer::new(384 * 1024))
+        .layer(PropagateRequestIdLayer::x_request_id())
         .layer(TraceLayer::new_for_http())
+        .layer(SetRequestIdLayer::new(
+            header::HeaderName::from_static("x-request-id"),
+            MakeRequestUuid,
+        ))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             move |state, request, next| {
@@ -286,8 +348,28 @@ fn router(state: AppState, ip_rate_limit_per_minute: u64) -> Router {
 }
 
 async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(signal) => signal,
+                Err(error) => {
+                    tracing::error!(%error, "failed to install SIGTERM handler");
+                    return;
+                }
+            };
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => {
+                if let Err(error) = result {
+                    tracing::error!(%error, "failed to install Ctrl-C handler");
+                }
+            }
+            _ = terminate.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
     if let Err(error) = tokio::signal::ctrl_c().await {
-        tracing::error!(%error, "failed to install shutdown signal");
+        tracing::error!(%error, "failed to install Ctrl-C handler");
     }
 }
 
@@ -341,19 +423,23 @@ async fn request_middleware(
             .metrics
             .requests_in_flight
             .fetch_sub(1, Ordering::Relaxed);
-        return (
+        let mut response = (
             StatusCode::TOO_MANY_REQUESTS,
             [(header::RETRY_AFTER, seconds.to_string())],
             Json(serde_json::json!({"code":"RATE_LIMITED","message":"rate limited"})),
         )
             .into_response();
+        set_security_headers(&mut response);
+        return response;
     }
-    let response = next.run(request).await;
-    if response.status().is_success() {
+    let mut response = next.run(request).await;
+    set_security_headers(&mut response);
+    let status = response.status();
+    if status.is_success() {
         state.metrics.responses_2xx.fetch_add(1, Ordering::Relaxed);
-    } else if response.status().is_client_error() {
+    } else if status.is_client_error() {
         state.metrics.responses_4xx.fetch_add(1, Ordering::Relaxed);
-    } else if response.status().is_server_error() {
+    } else if status.is_server_error() {
         state.metrics.responses_5xx.fetch_add(1, Ordering::Relaxed);
     }
     state
@@ -361,6 +447,20 @@ async fn request_middleware(
         .requests_in_flight
         .fetch_sub(1, Ordering::Relaxed);
     response
+}
+
+fn set_security_headers(response: &mut Response) {
+    let headers = response.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert("x-frame-options", HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
 }
 
 fn now() -> i64 {
@@ -379,6 +479,116 @@ fn hex_digest(value: &[u8]) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+fn audit_subject(value: &str) -> String {
+    hex_digest(value.as_bytes())[..16].to_owned()
+}
+
+fn audit(action: &'static str, actor: Option<&str>, resource: Option<&str>, outcome: &'static str) {
+    tracing::info!(
+        target: "dodomls_audit",
+        action,
+        actor = actor.map(audit_subject),
+        resource = resource.map(audit_subject),
+        outcome,
+        "security audit event"
+    );
+}
+
+fn normalize_username(value: &str) -> AppResult<String> {
+    let normalized = value.to_ascii_lowercase();
+    if value != normalized
+        || !(3..=32).contains(&normalized.len())
+        || !normalized
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+    {
+        return Err(AppError::Invalid(
+            "username must match [a-z0-9_]{3,32}".into(),
+        ));
+    }
+    Ok(normalized)
+}
+
+fn validate_remark(value: &str) -> AppResult<()> {
+    if value.len() > 128 {
+        return Err(AppError::Invalid("contact remark is too long".into()));
+    }
+    Ok(())
+}
+
+fn validate_conversation_name(value: &str) -> AppResult<()> {
+    if value.trim().is_empty() || value.len() > 128 {
+        return Err(AppError::Invalid(
+            "conversation name length is invalid".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn base32_encode(input: &[u8]) -> String {
+    const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let mut output = String::with_capacity(input.len().div_ceil(5) * 8);
+    let mut buffer = 0_u32;
+    let mut bits = 0_u8;
+    for byte in input {
+        buffer = (buffer << 8) | u32::from(*byte);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            output.push(ALPHABET[((buffer >> bits) & 31) as usize] as char);
+        }
+    }
+    if bits > 0 {
+        output.push(ALPHABET[((buffer << (5 - bits)) & 31) as usize] as char);
+    }
+    output
+}
+
+fn encrypt_totp_secret(state: &AppState, secret: &[u8]) -> AppResult<Vec<u8>> {
+    let mut nonce = [0_u8; 24];
+    OsRng.fill_bytes(&mut nonce);
+    let ciphertext = XChaCha20Poly1305::new(state.totp_encryption_key.as_ref().into())
+        .encrypt(XNonce::from_slice(&nonce), secret)
+        .map_err(|_| AppError::Internal(anyhow::anyhow!("encrypt TOTP secret")))?;
+    let mut encrypted = Vec::with_capacity(nonce.len() + ciphertext.len());
+    encrypted.extend_from_slice(&nonce);
+    encrypted.extend_from_slice(&ciphertext);
+    Ok(encrypted)
+}
+
+fn decrypt_totp_secret(state: &AppState, encrypted: &[u8]) -> AppResult<Vec<u8>> {
+    if encrypted.len() < 40 {
+        return Err(AppError::Internal(anyhow::anyhow!(
+            "invalid encrypted TOTP secret"
+        )));
+    }
+    XChaCha20Poly1305::new(state.totp_encryption_key.as_ref().into())
+        .decrypt(XNonce::from_slice(&encrypted[..24]), &encrypted[24..])
+        .map_err(|_| AppError::Internal(anyhow::anyhow!("decrypt TOTP secret")))
+}
+
+fn totp_code(secret: &[u8], step: i64) -> String {
+    let mut mac = <HmacSha1 as Mac>::new_from_slice(secret).expect("HMAC accepts TOTP secret");
+    mac.update(&(step as u64).to_be_bytes());
+    let digest = mac.finalize().into_bytes();
+    let offset = usize::from(digest[19] & 0x0f);
+    let binary = (u32::from(digest[offset] & 0x7f) << 24)
+        | (u32::from(digest[offset + 1]) << 16)
+        | (u32::from(digest[offset + 2]) << 8)
+        | u32::from(digest[offset + 3]);
+    format!("{:06}", binary % 1_000_000)
+}
+
+fn matching_totp_step(secret: &[u8], code: &str, timestamp: i64) -> Option<i64> {
+    if code.len() != 6 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let current = timestamp / 30;
+    (-1..=1)
+        .map(|offset| current + offset)
+        .find(|step| totp_code(secret, *step) == code)
 }
 fn internal(error: impl Into<anyhow::Error>) -> AppError {
     AppError::Internal(error.into())
@@ -505,7 +715,7 @@ fn validate_private_application(blob: &[u8], conversation_id: &str, epoch: i64) 
 }
 
 fn secret_hash(state: &AppState, secret: &str) -> [u8; 32] {
-    let mut mac = HmacSha256::new_from_slice(&state.account_pepper).expect("HMAC key");
+    let mut mac = <HmacSha256 as Mac>::new_from_slice(&state.account_pepper).expect("HMAC key");
     mac.update(secret.as_bytes());
     mac.finalize().into_bytes().into()
 }
@@ -547,26 +757,64 @@ async fn authenticate(state: &AppState, headers: &HeaderMap) -> AppResult<Authen
             .fetch_add(1, Ordering::Relaxed);
         return Err(AppError::RateLimited);
     }
+    let timestamp = now();
+    sqlx::query("UPDATE devices SET last_seen_at=? WHERE id=? AND last_seen_at<?")
+        .bind(timestamp)
+        .bind(&auth.device_id)
+        .bind(timestamp - 300)
+        .execute(&state.pool)
+        .await
+        .map_err(internal)?;
     Ok(auth)
+}
+
+async fn ensure_delivery_allowed(state: &AppState, device_id: &str) -> AppResult<()> {
+    let blocked: bool =
+        sqlx::query_scalar("SELECT delivery_blocked_at IS NOT NULL FROM devices WHERE id=?")
+            .bind(device_id)
+            .fetch_one(&state.pool)
+            .await
+            .map_err(internal)?;
+    if blocked {
+        return Err(AppError::Forbidden);
+    }
+    Ok(())
 }
 
 async fn create_account(State(state): State<AppState>) -> AppResult<Json<CreateAccountResponse>> {
     let account_uuid = Uuid::new_v4().to_string();
     let account_id = Uuid::new_v4().to_string();
     let hash = secret_hash(&state, &account_uuid);
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(internal)?;
+    let account_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM accounts")
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(internal)?;
+    if account_count >= 500 {
+        audit("account.created", None, None, "capacity_rejected");
+        return Err(AppError::Conflict(
+            "server cannot exceed 500 accounts".into(),
+        ));
+    }
     sqlx::query("INSERT INTO accounts(id, secret_hash, created_at) VALUES (?, ?, ?)")
         .bind(&account_id)
         .bind(hash.as_slice())
         .bind(now())
-        .execute(&state.pool)
+        .execute(&mut *tx)
         .await
         .map_err(internal)?;
+    tx.commit().await.map_err(internal)?;
     let qr_payload = format!("dodomls://account/import#uuid={account_uuid}");
     let qr_svg = QrCode::new(qr_payload.as_bytes())
         .map_err(internal)?
         .render::<svg::Color>()
         .min_dimensions(240, 240)
         .build();
+    audit("account.created", None, Some(&account_id), "success");
     Ok(Json(CreateAccountResponse {
         account_id,
         qr_payload,
@@ -580,6 +828,13 @@ async fn create_challenge(
     Json(req): Json<CreateChallengeRequest>,
 ) -> AppResult<Json<CreateChallengeResponse>> {
     let account_id = account_from_uuid(&state, &req.account_uuid).await?;
+    let totp_required: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM account_totp WHERE account_id=? AND state='enabled')",
+    )
+    .bind(&account_id)
+    .fetch_one(&state.pool)
+    .await
+    .map_err(internal)?;
     let id = Uuid::new_v4().to_string();
     let mut challenge = [0u8; 32];
     OsRng.fill_bytes(&mut challenge);
@@ -598,6 +853,7 @@ async fn create_challenge(
         challenge_id: id,
         challenge: STANDARD.encode(challenge),
         expires_at,
+        totp_required,
     }))
 }
 
@@ -624,7 +880,11 @@ async fn complete_login(
             "invalid Ed25519 key or signature length".into(),
         ));
     }
-    let mut tx = state.pool.begin().await.map_err(internal)?;
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(internal)?;
     let challenge: Vec<u8> = sqlx::query_scalar("SELECT challenge FROM auth_challenges WHERE id=? AND account_id=? AND consumed_at IS NULL AND expires_at>=?")
         .bind(&req.challenge_id).bind(&account_id).bind(now()).fetch_optional(&mut *tx).await.map_err(internal)?.ok_or(AppError::Unauthorized)?;
     let key_array: [u8; 32] = public_key
@@ -637,6 +897,50 @@ async fn complete_login(
         .map_err(|_| AppError::Invalid("invalid signature".into()))?;
     key.verify(&challenge, &signature)
         .map_err(|_| AppError::Unauthorized)?;
+    if let Some(totp) = sqlx::query("SELECT encrypted_secret,last_accepted_step,failed_attempts,locked_until FROM account_totp WHERE account_id=? AND state='enabled'")
+        .bind(&account_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(internal)?
+    {
+        let locked_until: Option<i64> = totp.get("locked_until");
+        if locked_until.is_some_and(|value| value > now()) {
+            return Err(AppError::Unauthorized);
+        }
+        let mut accepted = false;
+        if let Some(code) = req.totp_code.as_deref() {
+            let mut secret = decrypt_totp_secret(&state, totp.get::<Vec<u8>, _>("encrypted_secret").as_slice())?;
+            if let Some(step) = matching_totp_step(&secret, code, now()) {
+                let last_step: Option<i64> = totp.get("last_accepted_step");
+                if last_step.is_none_or(|last| step > last) {
+                    let changed = sqlx::query("UPDATE account_totp SET last_accepted_step=?,failed_attempts=0,locked_until=NULL WHERE account_id=? AND (last_accepted_step IS NULL OR last_accepted_step<?)")
+                        .bind(step).bind(&account_id).bind(step).execute(&mut *tx).await.map_err(internal)?;
+                    accepted = changed.rows_affected() == 1;
+                }
+            }
+            secret.zeroize();
+        } else if let Some(code) = req.recovery_code.as_deref() {
+            let changed = sqlx::query("UPDATE totp_recovery_codes SET consumed_at=? WHERE account_id=? AND code_hash=? AND consumed_at IS NULL")
+                .bind(now()).bind(&account_id).bind(secret_hash(&state, code).as_slice()).execute(&mut *tx).await.map_err(internal)?;
+            accepted = changed.rows_affected() == 1;
+            if accepted {
+                sqlx::query("UPDATE account_totp SET failed_attempts=0,locked_until=NULL WHERE account_id=?")
+                    .bind(&account_id).execute(&mut *tx).await.map_err(internal)?;
+            }
+        }
+        if !accepted {
+            let failed_attempts: i64 = totp.get("failed_attempts");
+            let next_attempts = failed_attempts + 1;
+            sqlx::query("UPDATE account_totp SET failed_attempts=?,locked_until=CASE WHEN ?>=5 THEN ? ELSE locked_until END WHERE account_id=?")
+                .bind(next_attempts).bind(next_attempts).bind(now()+300).bind(&account_id)
+                .execute(&mut *tx).await.map_err(internal)?;
+            sqlx::query("INSERT INTO security_events(id,account_id,kind,detail_json,created_at) VALUES (?,?,'login_totp_rejected','{}',?)")
+                .bind(Uuid::new_v4().to_string()).bind(&account_id).bind(now()).execute(&mut *tx).await.map_err(internal)?;
+            tx.commit().await.map_err(internal)?;
+            audit("session.login", None, Some(&account_id), "totp_rejected");
+            return Err(AppError::Unauthorized);
+        }
+    }
     let consumed =
         sqlx::query("UPDATE auth_challenges SET consumed_at=? WHERE id=? AND consumed_at IS NULL")
             .bind(now())
@@ -668,6 +972,18 @@ async fn complete_login(
             .map_err(internal)?;
         device_id
     } else {
+        let active_devices: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM devices WHERE account_id=? AND status='active'",
+        )
+        .bind(&account_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(internal)?;
+        if active_devices >= 6 {
+            return Err(AppError::Conflict(
+                "account already has 6 active devices".into(),
+            ));
+        }
         let device_id = Uuid::new_v4().to_string();
         let name = req.device_name.unwrap_or_else(|| "Unnamed device".into());
         if name.is_empty() || name.len() > 80 {
@@ -685,10 +1001,37 @@ async fn complete_login(
         .map_err(internal)?;
         sqlx::query("INSERT INTO security_events(id, account_id, kind, actor_device_id, created_at) VALUES (?, ?, 'device_added', ?, ?)")
             .bind(Uuid::new_v4().to_string()).bind(&account_id).bind(&device_id).bind(now()).execute(&mut *tx).await.map_err(internal)?;
+        let conversations: Vec<String> = sqlx::query_scalar(
+            "SELECT conversation_id FROM conversation_roles WHERE account_id=? AND state='active'",
+        )
+        .bind(&account_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(internal)?;
+        for conversation_id in &conversations {
+            sqlx::query("INSERT OR IGNORE INTO device_lifecycle_jobs(id,account_id,device_id,conversation_id,operation,reason,state,created_at,updated_at) VALUES (?,?,?,?,'add','new_device','pending',?,?)")
+                .bind(Uuid::new_v4().to_string()).bind(&account_id).bind(&device_id).bind(conversation_id).bind(now()).bind(now()).execute(&mut *tx).await.map_err(internal)?;
+        }
+        if !conversations.is_empty() {
+            sqlx::query("UPDATE devices SET delivery_blocked_at=? WHERE id=?")
+                .bind(now())
+                .bind(&device_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(internal)?;
+        }
         device_id
     };
+    sqlx::query("INSERT INTO security_events(id,account_id,kind,actor_device_id,detail_json,created_at) VALUES (?,?,'login_succeeded',?,'{}',?)")
+        .bind(Uuid::new_v4().to_string()).bind(&account_id).bind(&device_id).bind(now()).execute(&mut *tx).await.map_err(internal)?;
     tx.commit().await.map_err(internal)?;
     let (access_token, refresh_token) = issue_session(&state.pool, &device_id).await?;
+    audit(
+        "session.login",
+        Some(&device_id),
+        Some(&account_id),
+        "success",
+    );
     Ok(Json(LoginResponse {
         account_id,
         device_id,
@@ -715,7 +1058,19 @@ async fn refresh_session(
     if changed.rows_affected() != 1 {
         return Err(AppError::Unauthorized);
     }
+    sqlx::query("UPDATE devices SET last_seen_at=? WHERE id=?")
+        .bind(now())
+        .bind(&device_id)
+        .execute(&state.pool)
+        .await
+        .map_err(internal)?;
     let (access_token, refresh_token) = issue_session(&state.pool, &device_id).await?;
+    audit(
+        "session.refresh",
+        Some(&device_id),
+        Some(&account_id),
+        "success",
+    );
     Ok(Json(LoginResponse {
         account_id,
         device_id,
@@ -724,14 +1079,501 @@ async fn refresh_session(
     }))
 }
 
+async fn account_profile(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> AppResult<Json<AccountProfile>> {
+    let auth = authenticate(&state, &headers).await?;
+    let row = sqlx::query("SELECT a.username,EXISTS(SELECT 1 FROM account_totp t WHERE t.account_id=a.id AND t.state='enabled') AS totp_enabled FROM accounts a WHERE a.id=?")
+        .bind(&auth.account_id).fetch_one(&state.pool).await.map_err(internal)?;
+    Ok(Json(AccountProfile {
+        account_id: auth.account_id,
+        username: row.get("username"),
+        totp_enabled: row.get("totp_enabled"),
+    }))
+}
+
+async fn set_username(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<SetUsernameRequest>,
+) -> AppResult<Json<AccountProfile>> {
+    let auth = authenticate(&state, &headers).await?;
+    let normalized = normalize_username(&req.username)?;
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(internal)?;
+    let old: Option<String> =
+        sqlx::query_scalar("SELECT username_normalized FROM accounts WHERE id=?")
+            .bind(&auth.account_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(internal)?;
+    let reserved_by_other: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM username_reservations WHERE username_normalized=? AND account_id<>? AND reserved_until>?)")
+        .bind(&normalized).bind(&auth.account_id).bind(now()).fetch_one(&mut *tx).await.map_err(internal)?;
+    if reserved_by_other {
+        return Err(AppError::Conflict("username is reserved".into()));
+    }
+    let changed = sqlx::query("UPDATE accounts SET username=?,username_normalized=? WHERE id=?")
+        .bind(&normalized)
+        .bind(&normalized)
+        .bind(&auth.account_id)
+        .execute(&mut *tx)
+        .await;
+    if changed.is_err() {
+        return Err(AppError::Conflict("username is already in use".into()));
+    }
+    if let Some(old) = old.filter(|old| old != &normalized) {
+        sqlx::query("INSERT INTO username_reservations(username_normalized,account_id,reserved_until) VALUES (?,?,?) ON CONFLICT(username_normalized) DO UPDATE SET account_id=excluded.account_id,reserved_until=excluded.reserved_until")
+            .bind(old).bind(&auth.account_id).bind(now()+30*86_400).execute(&mut *tx).await.map_err(internal)?;
+    }
+    sqlx::query("DELETE FROM username_reservations WHERE username_normalized=? AND account_id=?")
+        .bind(&normalized)
+        .bind(&auth.account_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
+    tx.commit().await.map_err(internal)?;
+    audit(
+        "account.username_updated",
+        Some(&auth.device_id),
+        Some(&auth.account_id),
+        "success",
+    );
+    let totp_enabled: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM account_totp WHERE account_id=? AND state='enabled')",
+    )
+    .bind(&auth.account_id)
+    .fetch_one(&state.pool)
+    .await
+    .map_err(internal)?;
+    Ok(Json(AccountProfile {
+        account_id: auth.account_id,
+        username: Some(normalized),
+        totp_enabled,
+    }))
+}
+
+async fn rotate_account_uuid(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<RotateAccountUuidRequest>,
+) -> AppResult<StatusCode> {
+    let auth = authenticate(&state, &headers).await?;
+    let current = Uuid::parse_str(&req.current_account_uuid)
+        .map_err(|_| AppError::Invalid("current_account_uuid must be UUID".into()))?;
+    let replacement = Uuid::parse_str(&req.new_account_uuid)
+        .map_err(|_| AppError::Invalid("new_account_uuid must be UUID".into()))?;
+    if current == replacement || replacement.get_version_num() != 4 {
+        return Err(AppError::Invalid(
+            "new_account_uuid must be a different UUIDv4".into(),
+        ));
+    }
+    let current_hash = secret_hash(&state, &current.to_string());
+    let replacement_hash = secret_hash(&state, &replacement.to_string());
+    let access_hash = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(|value| sha256(value.as_bytes()))
+        .ok_or(AppError::Unauthorized)?;
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(internal)?;
+    let stored: Vec<u8> = sqlx::query_scalar("SELECT secret_hash FROM accounts WHERE id=?")
+        .bind(&auth.account_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(internal)?;
+    if stored != current_hash && stored != replacement_hash {
+        return Err(AppError::Unauthorized);
+    }
+    if stored == current_hash {
+        sqlx::query("UPDATE accounts SET secret_hash=? WHERE id=? AND secret_hash=?")
+            .bind(replacement_hash.as_slice())
+            .bind(&auth.account_id)
+            .bind(current_hash.as_slice())
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| AppError::Conflict("new UUID is already in use".into()))?;
+    }
+    sqlx::query("UPDATE sessions SET revoked_at=? WHERE device_id IN (SELECT id FROM devices WHERE account_id=?) AND access_token_hash<>? AND revoked_at IS NULL")
+        .bind(now()).bind(&auth.account_id).bind(access_hash.as_slice()).execute(&mut *tx).await.map_err(internal)?;
+    sqlx::query("INSERT INTO security_events(id,account_id,kind,actor_device_id,detail_json,created_at) VALUES (?,?,'account_uuid_rotated',?,'{}',?)")
+        .bind(Uuid::new_v4().to_string()).bind(&auth.account_id).bind(&auth.device_id).bind(now()).execute(&mut *tx).await.map_err(internal)?;
+    tx.commit().await.map_err(internal)?;
+    audit(
+        "account.uuid_rotated",
+        Some(&auth.device_id),
+        Some(&auth.account_id),
+        "success",
+    );
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_security_events(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> AppResult<Json<Vec<SecurityEventView>>> {
+    let auth = authenticate(&state, &headers).await?;
+    let events = sqlx::query_as::<_, SecurityEventView>("SELECT id,kind,actor_device_id,detail_json,created_at FROM security_events WHERE account_id=? ORDER BY created_at DESC,id DESC LIMIT 200")
+        .bind(auth.account_id).fetch_all(&state.pool).await.map_err(internal)?;
+    Ok(Json(events))
+}
+
+async fn setup_totp(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> AppResult<Json<TotpSetupResponse>> {
+    let auth = authenticate(&state, &headers).await?;
+    let enabled: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM account_totp WHERE account_id=? AND state='enabled')",
+    )
+    .bind(&auth.account_id)
+    .fetch_one(&state.pool)
+    .await
+    .map_err(internal)?;
+    if enabled {
+        return Err(AppError::Conflict("TOTP is already enabled".into()));
+    }
+    let mut secret = [0_u8; 20];
+    OsRng.fill_bytes(&mut secret);
+    let encrypted = encrypt_totp_secret(&state, &secret)?;
+    sqlx::query("INSERT INTO account_totp(account_id,encrypted_secret,state,created_at) VALUES (?,?,'pending',?) ON CONFLICT(account_id) DO UPDATE SET encrypted_secret=excluded.encrypted_secret,state='pending',last_accepted_step=NULL,failed_attempts=0,locked_until=NULL,created_at=excluded.created_at,confirmed_at=NULL")
+        .bind(&auth.account_id).bind(encrypted).bind(now()).execute(&state.pool).await.map_err(internal)?;
+    let encoded = base32_encode(&secret);
+    secret.zeroize();
+    let username: Option<String> = sqlx::query_scalar("SELECT username FROM accounts WHERE id=?")
+        .bind(&auth.account_id)
+        .fetch_one(&state.pool)
+        .await
+        .map_err(internal)?;
+    let label = username.unwrap_or_else(|| audit_subject(&auth.account_id));
+    let otpauth_uri = format!(
+        "otpauth://totp/DodoMLS:{label}?secret={encoded}&issuer=DodoMLS&algorithm=SHA1&digits=6&period=30"
+    );
+    let qr_svg = QrCode::new(otpauth_uri.as_bytes())
+        .map_err(internal)?
+        .render::<svg::Color>()
+        .min_dimensions(240, 240)
+        .build();
+    audit(
+        "account.totp_setup",
+        Some(&auth.device_id),
+        Some(&auth.account_id),
+        "pending",
+    );
+    Ok(Json(TotpSetupResponse {
+        secret: encoded,
+        otpauth_uri,
+        qr_svg,
+    }))
+}
+
+async fn confirm_totp(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<TotpCodeRequest>,
+) -> AppResult<Json<TotpConfirmResponse>> {
+    let auth = authenticate(&state, &headers).await?;
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(internal)?;
+    let encrypted: Vec<u8> = sqlx::query_scalar(
+        "SELECT encrypted_secret FROM account_totp WHERE account_id=? AND state='pending'",
+    )
+    .bind(&auth.account_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(internal)?
+    .ok_or(AppError::NotFound)?;
+    let mut secret = decrypt_totp_secret(&state, &encrypted)?;
+    let step = matching_totp_step(&secret, &req.code, now()).ok_or(AppError::Unauthorized)?;
+    secret.zeroize();
+    sqlx::query("UPDATE account_totp SET state='enabled',last_accepted_step=?,failed_attempts=0,locked_until=NULL,confirmed_at=? WHERE account_id=? AND state='pending'")
+        .bind(step).bind(now()).bind(&auth.account_id).execute(&mut *tx).await.map_err(internal)?;
+    sqlx::query("DELETE FROM totp_recovery_codes WHERE account_id=?")
+        .bind(&auth.account_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
+    let mut recovery_codes = Vec::with_capacity(10);
+    for _ in 0..10 {
+        let mut bytes = [0_u8; 12];
+        OsRng.fill_bytes(&mut bytes);
+        let code = URL_SAFE_NO_PAD.encode(bytes);
+        sqlx::query(
+            "INSERT INTO totp_recovery_codes(id,account_id,code_hash,created_at) VALUES (?,?,?,?)",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(&auth.account_id)
+        .bind(secret_hash(&state, &code).as_slice())
+        .bind(now())
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
+        recovery_codes.push(code);
+    }
+    sqlx::query("INSERT INTO security_events(id,account_id,kind,actor_device_id,detail_json,created_at) VALUES (?,?,'totp_enabled',?,'{}',?)")
+        .bind(Uuid::new_v4().to_string()).bind(&auth.account_id).bind(&auth.device_id).bind(now()).execute(&mut *tx).await.map_err(internal)?;
+    tx.commit().await.map_err(internal)?;
+    audit(
+        "account.totp_enabled",
+        Some(&auth.device_id),
+        Some(&auth.account_id),
+        "success",
+    );
+    Ok(Json(TotpConfirmResponse { recovery_codes }))
+}
+
+async fn disable_totp(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<TotpCodeRequest>,
+) -> AppResult<StatusCode> {
+    let auth = authenticate(&state, &headers).await?;
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(internal)?;
+    let row = sqlx::query("SELECT encrypted_secret,last_accepted_step FROM account_totp WHERE account_id=? AND state='enabled'")
+        .bind(&auth.account_id).fetch_optional(&mut *tx).await.map_err(internal)?.ok_or(AppError::NotFound)?;
+    let mut secret =
+        decrypt_totp_secret(&state, row.get::<Vec<u8>, _>("encrypted_secret").as_slice())?;
+    let last_step: Option<i64> = row.get("last_accepted_step");
+    let accepted_totp = matching_totp_step(&secret, &req.code, now())
+        .is_some_and(|step| last_step.is_none_or(|last| step > last));
+    secret.zeroize();
+    let accepted_recovery = if accepted_totp {
+        false
+    } else {
+        sqlx::query("UPDATE totp_recovery_codes SET consumed_at=? WHERE account_id=? AND code_hash=? AND consumed_at IS NULL")
+            .bind(now()).bind(&auth.account_id).bind(secret_hash(&state,&req.code).as_slice()).execute(&mut *tx).await.map_err(internal)?.rows_affected()==1
+    };
+    if !accepted_totp && !accepted_recovery {
+        return Err(AppError::Unauthorized);
+    }
+    sqlx::query("DELETE FROM totp_recovery_codes WHERE account_id=?")
+        .bind(&auth.account_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
+    sqlx::query("DELETE FROM account_totp WHERE account_id=?")
+        .bind(&auth.account_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
+    sqlx::query("UPDATE sessions SET revoked_at=? WHERE device_id IN (SELECT id FROM devices WHERE account_id=?) AND revoked_at IS NULL")
+        .bind(now()).bind(&auth.account_id).execute(&mut *tx).await.map_err(internal)?;
+    sqlx::query("INSERT INTO security_events(id,account_id,kind,actor_device_id,detail_json,created_at) VALUES (?,?,'totp_disabled',?,'{}',?)")
+        .bind(Uuid::new_v4().to_string()).bind(&auth.account_id).bind(&auth.device_id).bind(now()).execute(&mut *tx).await.map_err(internal)?;
+    tx.commit().await.map_err(internal)?;
+    audit(
+        "account.totp_disabled",
+        Some(&auth.device_id),
+        Some(&auth.account_id),
+        "success",
+    );
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn list_devices(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> AppResult<Json<Vec<DeviceView>>> {
     let auth = authenticate(&state, &headers).await?;
-    let value = sqlx::query_as::<_, DeviceView>("SELECT id,name,status,created_at,last_seen_at FROM devices WHERE account_id=? ORDER BY created_at")
+    let value = sqlx::query_as::<_, DeviceView>("SELECT id,name,status,created_at,last_seen_at,delivery_blocked_at,mls_removed_at,status='revoked' AS token_revoked,delivery_blocked_at IS NOT NULL AS delivery_blocked,mls_removed_at IS NOT NULL AS mls_removed FROM devices WHERE account_id=? ORDER BY created_at")
         .bind(auth.account_id).fetch_all(&state.pool).await.map_err(internal)?;
     Ok(Json(value))
+}
+
+const LIFECYCLE_JOB_SELECT: &str = "SELECT j.id,j.account_id,j.device_id,d.name AS device_name,j.conversation_id,c.name AS conversation_name,j.operation,j.reason,j.state,j.attempts,j.last_error,j.created_at,j.updated_at,j.completed_at FROM device_lifecycle_jobs j JOIN devices d ON d.id=j.device_id JOIN conversations c ON c.id=j.conversation_id";
+
+async fn list_own_lifecycle_jobs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> AppResult<Json<Vec<DeviceLifecycleJobView>>> {
+    let auth = authenticate(&state, &headers).await?;
+    let query = format!(
+        "{LIFECYCLE_JOB_SELECT} WHERE j.account_id=? ORDER BY j.created_at,j.id LIMIT 5000"
+    );
+    let jobs = sqlx::query_as::<_, DeviceLifecycleJobView>(&query)
+        .bind(auth.account_id)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(internal)?;
+    Ok(Json(jobs))
+}
+
+async fn list_actionable_lifecycle_jobs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> AppResult<Json<Vec<DeviceLifecycleJobView>>> {
+    let auth = authenticate(&state, &headers).await?;
+    ensure_delivery_allowed(&state, &auth.device_id).await?;
+    let query = format!(
+        "{LIFECYCLE_JOB_SELECT} JOIN conversation_roles r ON r.conversation_id=j.conversation_id JOIN conversation_device_intervals i ON i.conversation_id=j.conversation_id AND i.device_id=? AND i.left_seq IS NULL WHERE r.account_id=? AND r.role='owner' AND r.state='active' AND j.state IN ('pending','failed') ORDER BY j.created_at,j.id LIMIT 5000"
+    );
+    let jobs = sqlx::query_as::<_, DeviceLifecycleJobView>(&query)
+        .bind(&auth.device_id)
+        .bind(auth.account_id)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(internal)?;
+    Ok(Json(jobs))
+}
+
+async fn update_lifecycle_job(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateLifecycleJobRequest>,
+) -> AppResult<StatusCode> {
+    let auth = authenticate(&state, &headers).await?;
+    if !matches!(req.state.as_str(), "pending" | "failed") {
+        return Err(AppError::Invalid(
+            "lifecycle job can only be marked pending or failed".into(),
+        ));
+    }
+    if req.error.as_ref().is_some_and(|value| value.len() > 512) {
+        return Err(AppError::Invalid("lifecycle error is too long".into()));
+    }
+    let changed = sqlx::query("UPDATE device_lifecycle_jobs SET state=?,last_error=?,updated_at=? WHERE id=? AND state IN ('pending','failed') AND conversation_id IN (SELECT r.conversation_id FROM conversation_roles r JOIN conversation_device_intervals i ON i.conversation_id=r.conversation_id AND i.device_id=? AND i.left_seq IS NULL WHERE r.account_id=? AND r.role='owner' AND r.state='active')")
+        .bind(&req.state).bind(if req.state == "failed" { req.error.as_deref() } else { None }).bind(now()).bind(id).bind(&auth.device_id).bind(&auth.account_id)
+        .execute(&state.pool).await.map_err(internal)?;
+    if changed.rows_affected() != 1 {
+        return Err(AppError::NotFound);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_contacts(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> AppResult<Json<Vec<ContactView>>> {
+    let auth = authenticate(&state, &headers).await?;
+    let contacts = sqlx::query_as::<_, ContactView>("SELECT c.target_account_id AS account_id,a.username,c.remark,c.state,c.created_at,c.updated_at FROM contacts c JOIN accounts a ON a.id=c.target_account_id WHERE c.owner_account_id=? ORDER BY COALESCE(a.username,''),c.target_account_id")
+        .bind(auth.account_id).fetch_all(&state.pool).await.map_err(internal)?;
+    Ok(Json(contacts))
+}
+
+async fn add_contact(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AddContactRequest>,
+) -> AppResult<Json<ContactView>> {
+    let auth = authenticate(&state, &headers).await?;
+    let username = normalize_username(&req.username)?;
+    validate_remark(&req.remark)?;
+    let target: String = sqlx::query_scalar(
+        "SELECT id FROM accounts WHERE username_normalized=? AND status='active'",
+    )
+    .bind(&username)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(internal)?
+    .ok_or(AppError::NotFound)?;
+    if target == auth.account_id {
+        return Err(AppError::Invalid("cannot add your own account".into()));
+    }
+    let blocked_by_target: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM contacts WHERE owner_account_id=? AND target_account_id=? AND state='blocked')")
+        .bind(&target).bind(&auth.account_id).fetch_one(&state.pool).await.map_err(internal)?;
+    if blocked_by_target {
+        return Err(AppError::Forbidden);
+    }
+    let timestamp = now();
+    let row = sqlx::query("INSERT INTO contacts(owner_account_id,target_account_id,state,remark,created_at,updated_at) VALUES (?,?,'active',?,?,?) ON CONFLICT(owner_account_id,target_account_id) DO UPDATE SET state='active',remark=excluded.remark,updated_at=excluded.updated_at RETURNING created_at,updated_at")
+        .bind(&auth.account_id).bind(&target).bind(&req.remark).bind(timestamp).bind(timestamp)
+        .fetch_one(&state.pool).await.map_err(internal)?;
+    audit(
+        "contact.added",
+        Some(&auth.device_id),
+        Some(&target),
+        "success",
+    );
+    Ok(Json(ContactView {
+        account_id: target,
+        username: Some(username),
+        remark: req.remark,
+        state: "active".into(),
+        created_at: row.get("created_at"),
+        updated_at: row.get("updated_at"),
+    }))
+}
+
+async fn update_contact(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(username): Path<String>,
+    Json(req): Json<UpdateContactRequest>,
+) -> AppResult<Json<ContactView>> {
+    let auth = authenticate(&state, &headers).await?;
+    let username = normalize_username(&username)?;
+    validate_remark(&req.remark)?;
+    let row = sqlx::query("UPDATE contacts SET remark=?,updated_at=? WHERE owner_account_id=? AND target_account_id=(SELECT id FROM accounts WHERE username_normalized=?) RETURNING target_account_id,state,created_at,updated_at")
+        .bind(&req.remark).bind(now()).bind(&auth.account_id).bind(&username)
+        .fetch_optional(&state.pool).await.map_err(internal)?.ok_or(AppError::NotFound)?;
+    Ok(Json(ContactView {
+        account_id: row.get("target_account_id"),
+        username: Some(username),
+        remark: req.remark,
+        state: row.get("state"),
+        created_at: row.get("created_at"),
+        updated_at: row.get("updated_at"),
+    }))
+}
+
+async fn delete_contact(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(username): Path<String>,
+) -> AppResult<StatusCode> {
+    let auth = authenticate(&state, &headers).await?;
+    let username = normalize_username(&username)?;
+    let result = sqlx::query("DELETE FROM contacts WHERE owner_account_id=? AND target_account_id=(SELECT id FROM accounts WHERE username_normalized=?)")
+        .bind(&auth.account_id).bind(username).execute(&state.pool).await.map_err(internal)?;
+    if result.rows_affected() != 1 {
+        return Err(AppError::NotFound);
+    }
+    audit("contact.deleted", Some(&auth.device_id), None, "success");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn block_contact(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(username): Path<String>,
+) -> AppResult<StatusCode> {
+    let auth = authenticate(&state, &headers).await?;
+    let username = normalize_username(&username)?;
+    let target: String = sqlx::query_scalar(
+        "SELECT id FROM accounts WHERE username_normalized=? AND status='active'",
+    )
+    .bind(username)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(internal)?
+    .ok_or(AppError::NotFound)?;
+    if target == auth.account_id {
+        return Err(AppError::Invalid("cannot block your own account".into()));
+    }
+    let timestamp = now();
+    sqlx::query("INSERT INTO contacts(owner_account_id,target_account_id,state,created_at,updated_at) VALUES (?,?,'blocked',?,?) ON CONFLICT(owner_account_id,target_account_id) DO UPDATE SET state='blocked',remark='',updated_at=excluded.updated_at")
+        .bind(&auth.account_id).bind(&target).bind(timestamp).bind(timestamp).execute(&state.pool).await.map_err(internal)?;
+    audit(
+        "contact.blocked",
+        Some(&auth.device_id),
+        Some(&target),
+        "success",
+    );
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn revoke_device(
@@ -740,9 +1582,13 @@ async fn revoke_device(
     Path(device_id): Path<String>,
 ) -> AppResult<StatusCode> {
     let auth = authenticate(&state, &headers).await?;
-    let mut tx = state.pool.begin().await.map_err(internal)?;
-    let result = sqlx::query("UPDATE devices SET status='revoked', revoked_at=? WHERE id=? AND account_id=? AND status='active'")
-        .bind(now()).bind(&device_id).bind(&auth.account_id).execute(&mut *tx).await.map_err(internal)?;
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(internal)?;
+    let result = sqlx::query("UPDATE devices SET status='revoked',revoked_at=?,delivery_blocked_at=COALESCE(delivery_blocked_at,?) WHERE id=? AND account_id=? AND status='active'")
+        .bind(now()).bind(now()).bind(&device_id).bind(&auth.account_id).execute(&mut *tx).await.map_err(internal)?;
     if result.rows_affected() == 0 {
         return Err(AppError::NotFound);
     }
@@ -754,19 +1600,39 @@ async fn revoke_device(
         .map_err(internal)?;
     let conversations: Vec<String> = sqlx::query_scalar("SELECT conversation_id FROM conversation_device_intervals WHERE device_id=? AND left_seq IS NULL")
         .bind(&device_id).fetch_all(&mut *tx).await.map_err(internal)?;
-    for conversation_id in conversations {
+    for conversation_id in &conversations {
         sqlx::query("INSERT OR IGNORE INTO membership_removal_requests(id,conversation_id,target_device_id,reason,state,created_at) VALUES (?,?,?,'device_revoked','pending',?)")
             .bind(Uuid::new_v4().to_string()).bind(conversation_id).bind(&device_id).bind(now())
             .execute(&mut *tx).await.map_err(internal)?;
+        sqlx::query("INSERT OR IGNORE INTO device_lifecycle_jobs(id,account_id,device_id,conversation_id,operation,reason,state,created_at,updated_at) VALUES (?,?,?,?,'remove','device_revoked','pending',?,?)")
+            .bind(Uuid::new_v4().to_string()).bind(&auth.account_id).bind(&device_id).bind(conversation_id).bind(now()).bind(now()).execute(&mut *tx).await.map_err(internal)?;
     }
+    if conversations.is_empty() {
+        sqlx::query("UPDATE devices SET mls_removed_at=? WHERE id=?")
+            .bind(now())
+            .bind(&device_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(internal)?;
+    }
+    sqlx::query("INSERT INTO security_events(id,account_id,kind,actor_device_id,detail_json,created_at) VALUES (?,?,'device_revoked',?,?,?)")
+        .bind(Uuid::new_v4().to_string()).bind(&auth.account_id).bind(&auth.device_id)
+        .bind(serde_json::json!({"target_device_id": audit_subject(&device_id)}).to_string()).bind(now())
+        .execute(&mut *tx).await.map_err(internal)?;
     tx.commit().await.map_err(internal)?;
+    audit(
+        "device.revoked",
+        Some(&auth.device_id),
+        Some(&device_id),
+        "success",
+    );
     let _ = state.notifications.send(0);
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn cleanup_expired_key_packages(pool: &SqlitePool) -> Result<u64, sqlx::Error> {
     let timestamp = now();
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query(
         "UPDATE membership_intents SET state='expired' WHERE state='pending' AND expires_at<?",
     )
@@ -795,7 +1661,7 @@ async fn run_maintenance(
     policy: RetentionPolicy,
 ) -> Result<CleanupReport, sqlx::Error> {
     let timestamp = now();
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query(
         "UPDATE membership_intents SET state='expired' WHERE state='pending' AND expires_at<?",
     )
@@ -848,6 +1714,38 @@ async fn run_maintenance(
     .execute(&mut *tx)
     .await?
     .rows_affected();
+    let expired_username_reservations =
+        sqlx::query("DELETE FROM username_reservations WHERE reserved_until<=?")
+            .bind(timestamp)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+    let failed_lifecycle_jobs = sqlx::query("UPDATE device_lifecycle_jobs SET state='failed',last_error='membership intent expired',updated_at=?,membership_intent_id=NULL WHERE state='in_progress' AND membership_intent_id IN (SELECT id FROM membership_intents WHERE state='expired')")
+        .bind(timestamp).execute(&mut *tx).await?.rows_affected();
+    let stale_device_ids: Vec<String> = sqlx::query_scalar("SELECT d.id FROM devices d WHERE d.status='active' AND d.delivery_blocked_at IS NULL AND d.last_seen_at<? AND EXISTS (SELECT 1 FROM conversation_device_intervals own WHERE own.device_id=d.id AND own.left_seq IS NULL) AND NOT EXISTS (SELECT 1 FROM conversation_device_intervals own WHERE own.device_id=d.id AND own.left_seq IS NULL AND NOT EXISTS (SELECT 1 FROM conversation_device_intervals peer JOIN devices p ON p.id=peer.device_id WHERE peer.conversation_id=own.conversation_id AND peer.left_seq IS NULL AND peer.device_id<>d.id AND p.account_id=d.account_id AND p.status='active' AND p.delivery_blocked_at IS NULL))")
+        .bind(timestamp - 30 * 86_400).fetch_all(&mut *tx).await?;
+    for device_id in &stale_device_ids {
+        sqlx::query(
+            "UPDATE devices SET delivery_blocked_at=? WHERE id=? AND delivery_blocked_at IS NULL",
+        )
+        .bind(timestamp)
+        .bind(device_id)
+        .execute(&mut *tx)
+        .await?;
+        let account_id: String = sqlx::query_scalar("SELECT account_id FROM devices WHERE id=?")
+            .bind(device_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        let conversations: Vec<String> = sqlx::query_scalar("SELECT conversation_id FROM conversation_device_intervals WHERE device_id=? AND left_seq IS NULL")
+            .bind(device_id).fetch_all(&mut *tx).await?;
+        for conversation_id in conversations {
+            sqlx::query("INSERT OR IGNORE INTO device_lifecycle_jobs(id,account_id,device_id,conversation_id,operation,reason,state,created_at,updated_at) VALUES (?,?,?,?,'remove','stale_device','pending',?,?)")
+                .bind(Uuid::new_v4().to_string()).bind(&account_id).bind(device_id).bind(conversation_id).bind(timestamp).bind(timestamp).execute(&mut *tx).await?;
+        }
+        sqlx::query("INSERT INTO security_events(id,account_id,kind,actor_device_id,detail_json,created_at) VALUES (?,?,'device_delivery_blocked',NULL,'{\"reason\":\"stale_device\"}',?)")
+            .bind(Uuid::new_v4().to_string()).bind(account_id).bind(timestamp).execute(&mut *tx).await?;
+    }
+    let stale_devices = stale_device_ids.len() as u64;
     tx.commit().await?;
 
     let checkpoint = sqlx::query("PRAGMA wal_checkpoint(PASSIVE)")
@@ -861,6 +1759,9 @@ async fn run_maintenance(
         application_events,
         acknowledged_commits,
         stale_intents,
+        expired_username_reservations,
+        stale_devices,
+        failed_lifecycle_jobs,
         wal_busy: checkpoint.get(0),
         wal_log_pages: checkpoint.get(1),
         wal_checkpointed_pages: checkpoint.get(2),
@@ -890,6 +1791,13 @@ async fn metrics(State(state): State<AppState>) -> AppResult<Response> {
             .fetch_one(&state.pool)
             .await
             .map_err(internal)?;
+    let delivery_blocked_devices: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM devices WHERE delivery_blocked_at IS NOT NULL")
+            .fetch_one(&state.pool)
+            .await
+            .map_err(internal)?;
+    let pending_lifecycle_jobs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM device_lifecycle_jobs WHERE state IN ('pending','in_progress','welcome_pending','failed')")
+        .fetch_one(&state.pool).await.map_err(internal)?;
     let database_bytes: i64 = sqlx::query_scalar::<_, i64>("PRAGMA page_count")
         .fetch_one(&state.pool)
         .await
@@ -924,6 +1832,8 @@ async fn metrics(State(state): State<AppState>) -> AppResult<Response> {
             "dodomls_pending_welcomes {}\n",
             "dodomls_available_key_packages {}\n",
             "dodomls_offline_devices {}\n",
+            "dodomls_delivery_blocked_devices {}\n",
+            "dodomls_pending_device_lifecycle_jobs {}\n",
             "dodomls_database_bytes {}\n",
             "dodomls_database_pool_connections {}\n",
             "dodomls_database_pool_idle_connections {}\n"
@@ -945,6 +1855,8 @@ async fn metrics(State(state): State<AppState>) -> AppResult<Response> {
         pending_welcomes,
         available_key_packages,
         offline_devices,
+        delivery_blocked_devices,
+        pending_lifecycle_jobs,
         database_bytes,
         state.pool.size(),
         state.pool.num_idle(),
@@ -999,7 +1911,11 @@ async fn upload_key_packages(
     if req.packages.is_empty() || req.packages.len() > 100 {
         return Err(AppError::Invalid("package count must be 1..100".into()));
     }
-    let mut tx = state.pool.begin().await.map_err(internal)?;
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(internal)?;
     for package in req.packages {
         if package.cipher_suite != 1 {
             return Err(AppError::Invalid("unsupported MLS cipher suite".into()));
@@ -1063,51 +1979,93 @@ async fn claim_key_packages(
     headers: HeaderMap,
     Json(req): Json<ClaimKeyPackagesRequest>,
 ) -> AppResult<Json<Vec<ClaimedKeyPackage>>> {
-    authenticate(&state, &headers).await?;
+    let auth = authenticate(&state, &headers).await?;
+    ensure_delivery_allowed(&state, &auth.device_id).await?;
     cleanup_expired_key_packages(&state.pool)
         .await
         .map_err(internal)?;
-    if req.account_ids.is_empty() || req.account_ids.len() > 500 {
-        return Err(AppError::Invalid("account_ids count is invalid".into()));
+    if req.account_ids.is_empty() == req.device_ids.is_empty()
+        || req.account_ids.len() > 500
+        || req.device_ids.len() > 500
+    {
+        return Err(AppError::Invalid(
+            "provide 1..500 account_ids or device_ids, but not both".into(),
+        ));
     }
-    let mut tx = state.pool.begin().await.map_err(internal)?;
-    let mut result = Vec::new();
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(internal)?;
+    let mut targets = Vec::new();
     for account_id in req.account_ids.into_iter().collect::<HashSet<_>>() {
         let devices: Vec<String> =
             sqlx::query_scalar("SELECT id FROM devices WHERE account_id=? AND status='active'")
-                .bind(account_id)
+                .bind(&account_id)
                 .fetch_all(&mut *tx)
                 .await
                 .map_err(internal)?;
-        for device_id in devices {
-            loop {
-                let Some(row) = sqlx::query("SELECT id,device_id,cipher_suite,ref_hash,blob FROM key_packages WHERE device_id=? AND state='available' AND expires_at>? ORDER BY created_at LIMIT 1")
-                    .bind(&device_id).bind(now()).fetch_optional(&mut *tx).await.map_err(internal)? else { break; };
-                let blob: Vec<u8> = row.get("blob");
-                let still_valid = KeyPackageIn::tls_deserialize_exact(&blob)
-                    .and_then(|package| {
-                        package
-                            .validate(state.mls_provider.crypto(), ProtocolVersion::Mls10)
-                            .map_err(|error| tls_codec::Error::DecodingError(error.to_string()))
-                    })
-                    .is_ok();
-                if !still_valid {
-                    sqlx::query("UPDATE key_packages SET state='abandoned' WHERE id=? AND state='available'")
-                        .bind(row.get::<String, _>("id")).execute(&mut *tx).await.map_err(internal)?;
-                    continue;
-                }
-                let changed = sqlx::query("UPDATE key_packages SET state='claimed',claimed_at=? WHERE id=? AND state='available'")
-                    .bind(now()).bind(row.get::<String, _>("id")).execute(&mut *tx).await.map_err(internal)?;
-                if changed.rows_affected() == 1 {
-                    result.push(ClaimedKeyPackage {
-                        id: row.get("id"),
-                        device_id: row.get("device_id"),
-                        cipher_suite: row.get("cipher_suite"),
-                        ref_hash: row.get("ref_hash"),
-                        blob: STANDARD.encode(blob),
-                    });
-                    break;
-                }
+        targets.extend(
+            devices
+                .into_iter()
+                .map(|device_id| (account_id.clone(), device_id)),
+        );
+    }
+    for device_id in req.device_ids.into_iter().collect::<HashSet<_>>() {
+        let account_id: String =
+            sqlx::query_scalar("SELECT account_id FROM devices WHERE id=? AND status='active'")
+                .bind(&device_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(internal)?
+                .ok_or(AppError::NotFound)?;
+        let authorized: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM device_lifecycle_jobs j JOIN conversation_roles r ON r.conversation_id=j.conversation_id JOIN conversation_device_intervals i ON i.conversation_id=j.conversation_id AND i.device_id=? AND i.left_seq IS NULL WHERE j.device_id=? AND j.operation='add' AND j.state IN ('pending','failed') AND r.account_id=? AND r.role='owner' AND r.state='active')")
+            .bind(&auth.device_id).bind(&device_id).bind(&auth.account_id).fetch_one(&mut *tx).await.map_err(internal)?;
+        if !authorized {
+            return Err(AppError::Forbidden);
+        }
+        targets.push((account_id, device_id));
+    }
+    let mut result = Vec::new();
+    for (account_id, device_id) in targets {
+        let blocked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM contacts WHERE state='blocked' AND ((owner_account_id=? AND target_account_id=?) OR (owner_account_id=? AND target_account_id=?)))")
+            .bind(&auth.account_id).bind(&account_id).bind(&account_id).bind(&auth.account_id)
+            .fetch_one(&mut *tx).await.map_err(internal)?;
+        if blocked {
+            return Err(AppError::Forbidden);
+        }
+        loop {
+            let Some(row) = sqlx::query("SELECT id,device_id,cipher_suite,ref_hash,blob FROM key_packages WHERE device_id=? AND state='available' AND expires_at>? ORDER BY created_at LIMIT 1")
+                .bind(&device_id).bind(now()).fetch_optional(&mut *tx).await.map_err(internal)? else { break; };
+            let blob: Vec<u8> = row.get("blob");
+            let still_valid = KeyPackageIn::tls_deserialize_exact(&blob)
+                .and_then(|package| {
+                    package
+                        .validate(state.mls_provider.crypto(), ProtocolVersion::Mls10)
+                        .map_err(|error| tls_codec::Error::DecodingError(error.to_string()))
+                })
+                .is_ok();
+            if !still_valid {
+                sqlx::query(
+                    "UPDATE key_packages SET state='abandoned' WHERE id=? AND state='available'",
+                )
+                .bind(row.get::<String, _>("id"))
+                .execute(&mut *tx)
+                .await
+                .map_err(internal)?;
+                continue;
+            }
+            let changed = sqlx::query("UPDATE key_packages SET state='claimed',claimed_at=? WHERE id=? AND state='available'")
+                .bind(now()).bind(row.get::<String, _>("id")).execute(&mut *tx).await.map_err(internal)?;
+            if changed.rows_affected() == 1 {
+                result.push(ClaimedKeyPackage {
+                    id: row.get("id"),
+                    device_id: row.get("device_id"),
+                    cipher_suite: row.get("cipher_suite"),
+                    ref_hash: row.get("ref_hash"),
+                    blob: STANDARD.encode(blob),
+                });
+                break;
             }
         }
     }
@@ -1121,29 +2079,116 @@ async fn create_conversation(
     Json(req): Json<CreateConversationRequest>,
 ) -> AppResult<Json<ConversationState>> {
     let auth = authenticate(&state, &headers).await?;
+    let kind = req.kind.as_str();
+    let target_account = if matches!(req.kind, ConversationKind::Direct) {
+        let username = normalize_username(req.target_username.as_deref().ok_or_else(|| {
+            AppError::Invalid("direct conversation requires target_username".into())
+        })?)?;
+        let target: String = sqlx::query_scalar(
+            "SELECT id FROM accounts WHERE username_normalized=? AND status='active'",
+        )
+        .bind(username)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(internal)?
+        .ok_or(AppError::NotFound)?;
+        if target == auth.account_id {
+            return Err(AppError::Invalid(
+                "cannot create a direct conversation with yourself".into(),
+            ));
+        }
+        Some(target)
+    } else {
+        if req.target_username.is_some() {
+            return Err(AppError::Invalid(
+                "group conversation cannot have target_username".into(),
+            ));
+        }
+        if let Some(name) = req.name.as_deref() {
+            validate_conversation_name(name)?;
+        }
+        None
+    };
     let id = Uuid::new_v4().to_string();
     let ts = now();
-    let mut tx = state.pool.begin().await.map_err(internal)?;
-    sqlx::query("INSERT INTO conversations(id,kind,creator_device_id,created_at) VALUES (?,?,?,?)")
-        .bind(&id)
-        .bind(req.kind.as_str())
-        .bind(&auth.device_id)
-        .bind(ts)
-        .execute(&mut *tx)
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(internal)?;
+    if let Some(target) = target_account.as_deref() {
+        let contact_active: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM contacts WHERE owner_account_id=? AND target_account_id=? AND state='active')")
+            .bind(&auth.account_id).bind(target).fetch_one(&mut *tx).await.map_err(internal)?;
+        let blocked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM contacts WHERE state='blocked' AND ((owner_account_id=? AND target_account_id=?) OR (owner_account_id=? AND target_account_id=?)))")
+            .bind(&auth.account_id).bind(target).bind(target).bind(&auth.account_id).fetch_one(&mut *tx).await.map_err(internal)?;
+        if !contact_active || blocked {
+            return Err(AppError::Forbidden);
+        }
+        let (low, high) = if auth.account_id.as_str() < target {
+            (auth.account_id.as_str(), target)
+        } else {
+            (target, auth.account_id.as_str())
+        };
+        if let Some(row) = sqlx::query("SELECT c.id,c.current_epoch,c.next_group_seq,COALESCE(r.role,'pending') AS role FROM direct_conversation_pairs p JOIN conversations c ON c.id=p.conversation_id LEFT JOIN conversation_roles r ON r.conversation_id=c.id AND r.account_id=? AND r.state='active' WHERE p.account_low=? AND p.account_high=?")
+            .bind(&auth.account_id).bind(low).bind(high).fetch_optional(&mut *tx).await.map_err(internal)? {
+            return Ok(Json(ConversationState {
+                id: row.get("id"), kind: "direct".into(), current_epoch: row.get("current_epoch"),
+                next_group_seq: row.get("next_group_seq"), role: row.get("role"), created: false,
+            }));
+        }
+    }
+    sqlx::query(
+        "INSERT INTO conversations(id,kind,creator_device_id,name,created_at) VALUES (?,?,?,?,?)",
+    )
+    .bind(&id)
+    .bind(kind)
+    .bind(&auth.device_id)
+    .bind(req.name.as_deref())
+    .bind(ts)
+    .execute(&mut *tx)
+    .await
+    .map_err(internal)?;
     sqlx::query("INSERT INTO conversation_roles(conversation_id,account_id,role,state) VALUES (?,?,'owner','active')")
         .bind(&id).bind(&auth.account_id).execute(&mut *tx).await.map_err(internal)?;
     sqlx::query("INSERT INTO conversation_device_intervals(conversation_id,device_id,joined_seq,leaf_index) VALUES (?,?,0,0)")
         .bind(&id).bind(&auth.device_id).execute(&mut *tx).await.map_err(internal)?;
+    sqlx::query("INSERT INTO device_conversation_cursors(device_id,conversation_id,group_seq,updated_at) VALUES (?,?,0,?)")
+        .bind(&auth.device_id).bind(&id).bind(ts).execute(&mut *tx).await.map_err(internal)?;
+    if let Some(target) = target_account.as_deref() {
+        let (low, high) = if auth.account_id.as_str() < target {
+            (auth.account_id.as_str(), target)
+        } else {
+            (target, auth.account_id.as_str())
+        };
+        sqlx::query("INSERT INTO direct_conversation_pairs(account_low,account_high,conversation_id) VALUES (?,?,?)")
+            .bind(low).bind(high).bind(&id).execute(&mut *tx).await.map_err(internal)?;
+    }
     tx.commit().await.map_err(internal)?;
+    audit(
+        "conversation.created",
+        Some(&auth.device_id),
+        Some(&id),
+        "success",
+    );
     Ok(Json(ConversationState {
         id,
-        kind: req.kind.as_str().into(),
+        kind: kind.into(),
         current_epoch: 0,
         next_group_seq: 1,
         role: "owner".into(),
+        created: true,
     }))
+}
+
+async fn list_conversations(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> AppResult<Json<Vec<ConversationListItem>>> {
+    let auth = authenticate(&state, &headers).await?;
+    let rows = sqlx::query_as::<_, ConversationListItem>("SELECT c.id,c.kind,c.name,owner.account_id AS owner_account_id,owner_account.username AS owner_username,(SELECT COUNT(*) FROM conversation_roles members WHERE members.conversation_id=c.id AND members.state='active') AS member_count,last_event.group_seq AS last_group_seq,last_event.kind AS last_event_kind,last_event.created_at AS last_event_at,COALESCE(cursor.group_seq,0) AS read_group_seq,(SELECT COUNT(*) FROM events unread WHERE unread.conversation_id=c.id AND unread.group_seq>=device_membership.joined_seq AND unread.group_seq>COALESCE(cursor.group_seq,0)) AS unread_events FROM conversations c JOIN conversation_roles mine ON mine.conversation_id=c.id AND mine.account_id=? AND mine.state='active' JOIN conversation_device_intervals device_membership ON device_membership.conversation_id=c.id AND device_membership.device_id=? AND device_membership.left_seq IS NULL JOIN conversation_roles owner ON owner.conversation_id=c.id AND owner.role='owner' AND owner.state='active' JOIN accounts owner_account ON owner_account.id=owner.account_id LEFT JOIN events last_event ON last_event.server_seq=(SELECT MAX(e.server_seq) FROM events e WHERE e.conversation_id=c.id) LEFT JOIN device_conversation_cursors cursor ON cursor.device_id=? AND cursor.conversation_id=c.id ORDER BY COALESCE(last_event.server_seq,0) DESC,c.created_at DESC")
+        .bind(&auth.account_id).bind(&auth.device_id).bind(&auth.device_id)
+        .fetch_all(&state.pool).await.map_err(internal)?;
+    Ok(Json(rows))
 }
 
 async fn conversation_state(
@@ -1160,7 +2205,54 @@ async fn conversation_state(
         current_epoch: row.get("current_epoch"),
         next_group_seq: row.get("next_group_seq"),
         role: row.get("role"),
+        created: false,
     }))
+}
+
+async fn update_conversation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateConversationRequest>,
+) -> AppResult<StatusCode> {
+    let auth = authenticate(&state, &headers).await?;
+    validate_conversation_name(&req.name)?;
+    let result = sqlx::query("UPDATE conversations SET name=? WHERE id=? AND kind='group' AND EXISTS(SELECT 1 FROM conversation_roles WHERE conversation_id=? AND account_id=? AND role='owner' AND state='active')")
+        .bind(req.name.trim()).bind(&id).bind(&id).bind(&auth.account_id)
+        .execute(&state.pool).await.map_err(internal)?;
+    if result.rows_affected() != 1 {
+        return Err(AppError::Forbidden);
+    }
+    audit(
+        "conversation.renamed",
+        Some(&auth.device_id),
+        Some(&id),
+        "success",
+    );
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn ack_conversation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ConversationAckRequest>,
+) -> AppResult<StatusCode> {
+    let auth = authenticate(&state, &headers).await?;
+    if req.group_seq < 0 {
+        return Err(AppError::Invalid("group_seq must be non-negative".into()));
+    }
+    let maximum: Option<i64> = sqlx::query_scalar("SELECT c.next_group_seq-1 FROM conversations c JOIN conversation_device_intervals i ON i.conversation_id=c.id AND i.device_id=? AND i.left_seq IS NULL WHERE c.id=?")
+        .bind(&auth.device_id).bind(&id).fetch_optional(&state.pool).await.map_err(internal)?;
+    let maximum = maximum.ok_or(AppError::NotFound)?;
+    if req.group_seq > maximum {
+        return Err(AppError::Invalid(
+            "group_seq is ahead of the conversation".into(),
+        ));
+    }
+    sqlx::query("INSERT INTO device_conversation_cursors(device_id,conversation_id,group_seq,updated_at) VALUES (?,?,?,?) ON CONFLICT(device_id,conversation_id) DO UPDATE SET group_seq=MAX(group_seq,excluded.group_seq),updated_at=excluded.updated_at")
+        .bind(&auth.device_id).bind(id).bind(req.group_seq).bind(now()).execute(&state.pool).await.map_err(internal)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn list_members(
@@ -1175,7 +2267,7 @@ async fn list_members(
     if allowed != 1 {
         return Err(AppError::NotFound);
     }
-    let members = sqlx::query_as::<_, ConversationMemberView>("SELECT d.account_id,i.device_id,d.name AS device_name,d.status AS device_status,r.role,i.leaf_index,i.joined_seq FROM conversation_device_intervals i JOIN devices d ON d.id=i.device_id JOIN conversation_roles r ON r.conversation_id=i.conversation_id AND r.account_id=d.account_id WHERE i.conversation_id=? AND i.left_seq IS NULL ORDER BY i.leaf_index")
+    let members = sqlx::query_as::<_, ConversationMemberView>("SELECT d.account_id,a.username,i.device_id,d.name AS device_name,d.status AS device_status,r.role,i.leaf_index,i.joined_seq FROM conversation_device_intervals i JOIN devices d ON d.id=i.device_id JOIN accounts a ON a.id=d.account_id JOIN conversation_roles r ON r.conversation_id=i.conversation_id AND r.account_id=d.account_id WHERE i.conversation_id=? AND i.left_seq IS NULL ORDER BY i.leaf_index")
         .bind(id).fetch_all(&state.pool).await.map_err(internal)?;
     Ok(Json(members))
 }
@@ -1228,6 +2320,7 @@ async fn create_intent(
     Json(req): Json<CreateIntentRequest>,
 ) -> AppResult<Json<IntentResponse>> {
     let auth = authenticate(&state, &headers).await?;
+    ensure_delivery_allowed(&state, &auth.device_id).await?;
     validate_delta(&req.delta, &auth.device_id)?;
     let row = sqlx::query("SELECT c.current_epoch,r.role FROM conversations c JOIN conversation_roles r ON r.conversation_id=c.id WHERE c.id=? AND r.account_id=? AND r.state='active'")
         .bind(&id).bind(&auth.account_id).fetch_optional(&state.pool).await.map_err(internal)?.ok_or(AppError::NotFound)?;
@@ -1240,6 +2333,17 @@ async fn create_intent(
             "epoch conflict; current_epoch={current_epoch}"
         )));
     }
+    let active_devices: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM conversation_device_intervals WHERE conversation_id=? AND left_seq IS NULL")
+        .bind(&id).fetch_one(&state.pool).await.map_err(internal)?;
+    let prospective_devices = active_devices + req.delta.add_device_ids.len() as i64
+        - req.delta.remove_device_ids.len() as i64;
+    if prospective_devices > 3000 {
+        return Err(AppError::Conflict(
+            "conversation cannot exceed 3000 active devices".into(),
+        ));
+    }
+    let mut account_ids: HashSet<String> = sqlx::query_scalar("SELECT DISTINCT d.account_id FROM conversation_device_intervals i JOIN devices d ON d.id=i.device_id WHERE i.conversation_id=? AND i.left_seq IS NULL")
+        .bind(&id).fetch_all(&state.pool).await.map_err(internal)?.into_iter().collect();
     for target in &req.delta.add_device_ids {
         let active: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM devices WHERE id=? AND status='active'")
@@ -1251,6 +2355,24 @@ async fn create_intent(
             return Err(AppError::Invalid(format!(
                 "add target device {target} is not active"
             )));
+        }
+        let target_account: String =
+            sqlx::query_scalar("SELECT account_id FROM devices WHERE id=?")
+                .bind(target)
+                .fetch_one(&state.pool)
+                .await
+                .map_err(internal)?;
+        let blocked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM contacts WHERE state='blocked' AND ((owner_account_id=? AND target_account_id=?) OR (owner_account_id=? AND target_account_id=?)))")
+            .bind(&auth.account_id).bind(&target_account).bind(&target_account).bind(&auth.account_id)
+            .fetch_one(&state.pool).await.map_err(internal)?;
+        if blocked {
+            return Err(AppError::Forbidden);
+        }
+        account_ids.insert(target_account);
+        if account_ids.len() > 500 {
+            return Err(AppError::Conflict(
+                "conversation cannot exceed 500 accounts".into(),
+            ));
         }
         let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM conversation_device_intervals WHERE conversation_id=? AND device_id=? AND left_seq IS NULL")
             .bind(&id).bind(target).fetch_one(&state.pool).await.map_err(internal)?;
@@ -1279,9 +2401,13 @@ async fn create_intent(
     }
     let intent_id = Uuid::new_v4().to_string();
     let expires_at = now() + 600;
-    let mut tx = state.pool.begin().await.map_err(internal)?;
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(internal)?;
     sqlx::query("INSERT INTO membership_intents(id,conversation_id,expected_epoch,actor_device_id,delta_json,state,expires_at,created_at) VALUES (?,?,?,?,?,'pending',?,?)")
-        .bind(&intent_id).bind(id).bind(req.expected_epoch).bind(auth.device_id).bind(serde_json::to_string(&req.delta).map_err(internal)?).bind(expires_at).bind(now())
+        .bind(&intent_id).bind(&id).bind(req.expected_epoch).bind(&auth.device_id).bind(serde_json::to_string(&req.delta).map_err(internal)?).bind(expires_at).bind(now())
         .execute(&mut *tx).await.map_err(internal)?;
     for (device_id, reference) in &req.delta.add_key_package_refs {
         let locked = sqlx::query("UPDATE key_packages SET intent_id=? WHERE device_id=? AND ref_hash=? AND state='claimed' AND intent_id IS NULL")
@@ -1292,7 +2418,21 @@ async fn create_intent(
             ));
         }
     }
+    for device_id in &req.delta.add_device_ids {
+        sqlx::query("UPDATE device_lifecycle_jobs SET state='in_progress',attempts=attempts+1,last_error=NULL,updated_at=?,membership_intent_id=? WHERE conversation_id=? AND device_id=? AND operation='add' AND state IN ('pending','failed')")
+            .bind(now()).bind(&intent_id).bind(&id).bind(device_id).execute(&mut *tx).await.map_err(internal)?;
+    }
+    for device_id in &req.delta.remove_device_ids {
+        sqlx::query("UPDATE device_lifecycle_jobs SET state='in_progress',attempts=attempts+1,last_error=NULL,updated_at=?,membership_intent_id=? WHERE conversation_id=? AND device_id=? AND operation='remove' AND state IN ('pending','failed')")
+            .bind(now()).bind(&intent_id).bind(&id).bind(device_id).execute(&mut *tx).await.map_err(internal)?;
+    }
     tx.commit().await.map_err(internal)?;
+    audit(
+        "membership.intent_created",
+        Some(&auth.device_id),
+        Some(&id),
+        "success",
+    );
     Ok(Json(IntentResponse {
         intent_id,
         expires_at,
@@ -1306,6 +2446,7 @@ async fn submit_commit(
     Json(req): Json<SubmitCommitRequest>,
 ) -> AppResult<Json<AcceptedEvent>> {
     let auth = authenticate(&state, &headers).await?;
+    ensure_delivery_allowed(&state, &auth.device_id).await?;
     Uuid::parse_str(&req.request_id)
         .map_err(|_| AppError::Invalid("request_id must be UUID".into()))?;
     let blob = decode_b64(
@@ -1330,7 +2471,11 @@ async fn submit_commit(
             decode_b64(&welcome.blob, "Welcome", MAX_MLS_MESSAGE_BYTES)?,
         ));
     }
-    let mut tx = state.pool.begin().await.map_err(internal)?;
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(internal)?;
     if let Some(row) = sqlx::query("SELECT server_seq,event_id,group_seq,epoch FROM events WHERE sender_device_id=? AND client_message_id=?")
         .bind(&auth.device_id).bind(&req.request_id).fetch_optional(&mut *tx).await.map_err(internal)? {
         return Ok(Json(AcceptedEvent { server_seq: row.get("server_seq"), event_id: row.get("event_id"), group_seq: row.get("group_seq"), epoch: row.get("epoch"), duplicate: true }));
@@ -1419,6 +2564,10 @@ async fn submit_commit(
         }
         sqlx::query("UPDATE membership_removal_requests SET state='completed',completed_at=? WHERE conversation_id=? AND target_device_id=? AND state='pending'")
             .bind(now()).bind(&id).bind(device_id).execute(&mut *tx).await.map_err(internal)?;
+        sqlx::query("UPDATE device_lifecycle_jobs SET state='completed',completed_at=?,updated_at=?,last_error=NULL WHERE conversation_id=? AND device_id=? AND operation='remove' AND state='in_progress' AND membership_intent_id=?")
+            .bind(now()).bind(now()).bind(&id).bind(device_id).bind(&req.intent_id).execute(&mut *tx).await.map_err(internal)?;
+        sqlx::query("INSERT OR IGNORE INTO device_lifecycle_jobs(id,account_id,device_id,conversation_id,operation,reason,state,created_at,updated_at) SELECT ?,account_id,device_id,conversation_id,'add','stale_device','pending',?,? FROM device_lifecycle_jobs WHERE conversation_id=? AND device_id=? AND operation='remove' AND reason='stale_device' AND state='completed'")
+            .bind(Uuid::new_v4().to_string()).bind(now()).bind(now()).bind(&id).bind(device_id).execute(&mut *tx).await.map_err(internal)?;
         let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM conversation_device_intervals i JOIN devices d ON d.id=i.device_id WHERE i.conversation_id=? AND d.account_id=? AND i.left_seq IS NULL")
             .bind(&id).bind(&removed_account_id).fetch_one(&mut *tx).await.map_err(internal)?;
         if remaining == 0 {
@@ -1429,6 +2578,8 @@ async fn submit_commit(
     for (device_id, leaf_index) in &additions {
         sqlx::query("INSERT INTO conversation_device_intervals(conversation_id,device_id,joined_seq,leaf_index) VALUES (?,?,?,?)")
             .bind(&id).bind(device_id).bind(group_seq).bind(leaf_index).execute(&mut *tx).await.map_err(internal)?;
+        sqlx::query("INSERT INTO device_conversation_cursors(device_id,conversation_id,group_seq,updated_at) VALUES (?,?,?,?) ON CONFLICT(device_id,conversation_id) DO UPDATE SET group_seq=excluded.group_seq,updated_at=excluded.updated_at")
+            .bind(device_id).bind(&id).bind((group_seq-1).max(0)).bind(now()).execute(&mut *tx).await.map_err(internal)?;
         let account_id: String = sqlx::query_scalar("SELECT account_id FROM devices WHERE id=?")
             .bind(device_id)
             .fetch_one(&mut *tx)
@@ -1436,6 +2587,20 @@ async fn submit_commit(
             .map_err(internal)?;
         sqlx::query("INSERT INTO conversation_roles(conversation_id,account_id,role,state) VALUES (?,?,'member','active') ON CONFLICT(conversation_id,account_id) DO UPDATE SET state='active'")
             .bind(&id).bind(account_id).execute(&mut *tx).await.map_err(internal)?;
+        sqlx::query("UPDATE device_lifecycle_jobs SET state='welcome_pending',updated_at=?,last_error=NULL WHERE conversation_id=? AND device_id=? AND operation='add' AND state='in_progress' AND membership_intent_id=?")
+            .bind(now()).bind(&id).bind(device_id).bind(&req.intent_id).execute(&mut *tx).await.map_err(internal)?;
+    }
+    for device_id in &delta.remove_device_ids {
+        let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM device_lifecycle_jobs WHERE device_id=? AND operation='remove' AND state IN ('pending','in_progress','failed')")
+            .bind(device_id).fetch_one(&mut *tx).await.map_err(internal)?;
+        if pending == 0 {
+            sqlx::query("UPDATE devices SET mls_removed_at=? WHERE id=?")
+                .bind(now())
+                .bind(device_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(internal)?;
+        }
     }
     let committed_packages = sqlx::query(
         "UPDATE key_packages SET state='committed' WHERE intent_id=? AND state='claimed'",
@@ -1459,6 +2624,12 @@ async fn submit_commit(
         .await
         .map_err(internal)?;
     tx.commit().await.map_err(internal)?;
+    audit(
+        "membership.commit_accepted",
+        Some(&auth.device_id),
+        Some(&id),
+        "success",
+    );
     let _ = state.notifications.send(server_seq);
     Ok(Json(AcceptedEvent {
         event_id,
@@ -1476,6 +2647,7 @@ async fn submit_message(
     Json(req): Json<SubmitMessageRequest>,
 ) -> AppResult<Json<AcceptedEvent>> {
     let auth = authenticate(&state, &headers).await?;
+    ensure_delivery_allowed(&state, &auth.device_id).await?;
     Uuid::parse_str(&req.request_id)
         .map_err(|_| AppError::Invalid("request_id must be UUID".into()))?;
     Uuid::parse_str(&req.client_message_id)
@@ -1486,7 +2658,11 @@ async fn submit_message(
         MAX_MLS_MESSAGE_BYTES,
     )?;
     validate_private_application(&blob, &id, req.epoch)?;
-    let mut tx = state.pool.begin().await.map_err(internal)?;
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(internal)?;
     if let Some(row) = sqlx::query("SELECT server_seq,event_id,group_seq,epoch,mls_blob FROM events WHERE sender_device_id=? AND client_message_id=?")
         .bind(&auth.device_id).bind(&req.client_message_id).fetch_optional(&mut *tx).await.map_err(internal)? {
         let existing: Vec<u8> = row.get("mls_blob");
@@ -1509,6 +2685,12 @@ async fn submit_message(
         .fetch_one(&mut *tx).await.map_err(internal)?;
     let server_seq: i64 = inserted.get("server_seq");
     tx.commit().await.map_err(internal)?;
+    audit(
+        "message.accepted",
+        Some(&auth.device_id),
+        Some(&id),
+        "success",
+    );
     let _ = state.notifications.send(server_seq);
     Ok(Json(AcceptedEvent {
         event_id,
@@ -1545,18 +2727,41 @@ async fn ack_welcome(
     Path(id): Path<String>,
 ) -> AppResult<StatusCode> {
     let auth = authenticate(&state, &headers).await?;
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(internal)?;
+    let conversation_id: String = sqlx::query_scalar(
+        "SELECT conversation_id FROM welcomes WHERE id=? AND target_device_id=?",
+    )
+    .bind(&id)
+    .bind(&auth.device_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(internal)?
+    .ok_or(AppError::NotFound)?;
     let result = sqlx::query(
         "UPDATE welcomes SET consumed_at=COALESCE(consumed_at,?) WHERE id=? AND target_device_id=?",
     )
     .bind(now())
-    .bind(id)
-    .bind(auth.device_id)
-    .execute(&state.pool)
+    .bind(&id)
+    .bind(&auth.device_id)
+    .execute(&mut *tx)
     .await
     .map_err(internal)?;
     if result.rows_affected() != 1 {
         return Err(AppError::NotFound);
     }
+    sqlx::query("UPDATE device_lifecycle_jobs SET state='completed',completed_at=COALESCE(completed_at,?),updated_at=?,last_error=NULL WHERE conversation_id=? AND device_id=? AND operation='add' AND state='welcome_pending'")
+        .bind(now()).bind(now()).bind(conversation_id).bind(&auth.device_id).execute(&mut *tx).await.map_err(internal)?;
+    let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM device_lifecycle_jobs WHERE device_id=? AND operation='add' AND state IN ('pending','in_progress','welcome_pending','failed')")
+        .bind(&auth.device_id).fetch_one(&mut *tx).await.map_err(internal)?;
+    if pending == 0 {
+        sqlx::query("UPDATE devices SET delivery_blocked_at=NULL,mls_removed_at=NULL WHERE id=? AND status='active'")
+            .bind(&auth.device_id).execute(&mut *tx).await.map_err(internal)?;
+    }
+    tx.commit().await.map_err(internal)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1566,6 +2771,7 @@ async fn list_events(
     Query(query): Query<EventsQuery>,
 ) -> AppResult<Json<EventsResponse>> {
     let auth = authenticate(&state, &headers).await?;
+    ensure_delivery_allowed(&state, &auth.device_id).await?;
     let after = query.after.unwrap_or(0).max(0);
     let limit = query.limit.unwrap_or(100).clamp(1, 500);
     let rows = sqlx::query("SELECT DISTINCT e.server_seq,e.event_id,e.conversation_id,e.group_seq,e.epoch,e.kind,e.sender_device_id,sender.account_id AS sender_account_id,sender.name AS sender_device_name,e.client_message_id,e.mls_blob,e.created_at FROM events e JOIN devices sender ON sender.id=e.sender_device_id JOIN conversation_device_intervals i ON i.conversation_id=e.conversation_id AND i.device_id=? WHERE e.server_seq>? AND e.group_seq>=i.joined_seq AND (i.left_seq IS NULL OR e.group_seq<=i.left_seq) ORDER BY e.server_seq LIMIT ?")
@@ -1612,8 +2818,16 @@ async fn ack_events(
             "server_seq is ahead of the server".into(),
         ));
     }
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(internal)?;
     sqlx::query("UPDATE device_global_cursors SET server_seq=MAX(server_seq,?),updated_at=? WHERE device_id=?")
-        .bind(req.server_seq).bind(now()).bind(auth.device_id).execute(&state.pool).await.map_err(internal)?;
+        .bind(req.server_seq).bind(now()).bind(&auth.device_id).execute(&mut *tx).await.map_err(internal)?;
+    sqlx::query("INSERT INTO device_conversation_cursors(device_id,conversation_id,group_seq,updated_at) SELECT ?,e.conversation_id,MAX(e.group_seq),? FROM events e JOIN conversation_device_intervals i ON i.conversation_id=e.conversation_id AND i.device_id=? WHERE e.server_seq<=? AND e.group_seq>=i.joined_seq AND (i.left_seq IS NULL OR e.group_seq<=i.left_seq) GROUP BY e.conversation_id ON CONFLICT(device_id,conversation_id) DO UPDATE SET group_seq=MAX(group_seq,excluded.group_seq),updated_at=excluded.updated_at")
+        .bind(&auth.device_id).bind(now()).bind(&auth.device_id).bind(req.server_seq).execute(&mut *tx).await.map_err(internal)?;
+    tx.commit().await.map_err(internal)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1665,15 +2879,20 @@ async fn realtime_socket(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::to_bytes;
     use ed25519_dalek::{Signer, SigningKey};
     use openmls_basic_credential::SignatureKeyPair;
     use openmls_rust_crypto::OpenMlsRustCrypto;
+    use sqlx::Connection as _;
     use tls_codec::Serialize as _;
+    use tower::ServiceExt;
 
     struct TestDevice {
         account_id: String,
+        account_uuid: String,
         device_id: String,
         headers: HeaderMap,
+        signer: SigningKey,
     }
 
     async fn test_state() -> AppState {
@@ -1689,15 +2908,24 @@ mod tests {
             metrics: Arc::default(),
             account_rate_limit_per_minute: 10_000,
             trusted_proxy_ips: Arc::default(),
+            totp_encryption_key: Arc::new([42_u8; 32]),
         }
     }
 
     async fn register(state: &AppState, name: &str) -> TestDevice {
         let Json(account) = create_account(State(state.clone())).await.unwrap();
+        enroll_existing_account(state, &account.account_uuid, name).await
+    }
+
+    async fn enroll_existing_account(
+        state: &AppState,
+        account_uuid: &str,
+        name: &str,
+    ) -> TestDevice {
         let Json(challenge) = create_challenge(
             State(state.clone()),
             Json(CreateChallengeRequest {
-                account_uuid: account.account_uuid.clone(),
+                account_uuid: account_uuid.to_owned(),
             }),
         )
         .await
@@ -1708,12 +2936,14 @@ mod tests {
         let Json(login) = complete_login(
             State(state.clone()),
             Json(CompleteLoginRequest {
-                account_uuid: account.account_uuid.clone(),
+                account_uuid: account_uuid.to_owned(),
                 challenge_id: challenge.challenge_id,
                 device_id: None,
                 device_name: Some(name.into()),
                 device_auth_public_key: STANDARD.encode(signer.verifying_key().as_bytes()),
                 signature: STANDARD.encode(signature.to_bytes()),
+                totp_code: None,
+                recovery_code: None,
             }),
         )
         .await
@@ -1724,16 +2954,30 @@ mod tests {
             format!("Bearer {}", login.access_token).parse().unwrap(),
         );
         let stored: Vec<u8> = sqlx::query_scalar("SELECT secret_hash FROM accounts WHERE id=?")
-            .bind(&account.account_id)
+            .bind(&login.account_id)
             .fetch_one(&state.pool)
             .await
             .unwrap();
-        assert_ne!(stored, account.account_uuid.as_bytes());
+        assert_ne!(stored, account_uuid.as_bytes());
         TestDevice {
             account_id: login.account_id,
+            account_uuid: account_uuid.to_owned(),
             device_id: login.device_id,
             headers,
+            signer,
         }
+    }
+
+    async fn username(state: &AppState, device: &TestDevice, value: &str) {
+        let _ = set_username(
+            State(state.clone()),
+            device.headers.clone(),
+            Json(SetUsernameRequest {
+                username: value.into(),
+            }),
+        )
+        .await
+        .unwrap();
     }
 
     fn mls_wire_messages(
@@ -1871,6 +3115,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concurrent_key_package_claim_has_exactly_one_winner() {
+        let state = test_state().await;
+        let alice = register(&state, "Alice").await;
+        let bob = register(&state, "Bob").await;
+        upload_key_packages(
+            State(state.clone()),
+            bob.headers.clone(),
+            Json(UploadKeyPackagesRequest {
+                packages: vec![KeyPackageInput {
+                    cipher_suite: 1,
+                    expires_at: now() + 3600,
+                    blob: key_package_blob(bob.device_id.as_bytes()),
+                }],
+            }),
+        )
+        .await
+        .unwrap();
+
+        let mut tasks = Vec::new();
+        for _ in 0..20 {
+            let state = state.clone();
+            let headers = alice.headers.clone();
+            let account_id = bob.account_id.clone();
+            tasks.push(tokio::spawn(async move {
+                claim_key_packages(
+                    State(state),
+                    headers,
+                    Json(ClaimKeyPackagesRequest {
+                        account_ids: vec![account_id],
+                        device_ids: vec![],
+                    }),
+                )
+                .await
+                .map(|Json(packages)| packages.len())
+            }));
+        }
+        let mut claimed = 0;
+        for task in tasks {
+            claimed += task.await.unwrap().unwrap();
+        }
+        assert_eq!(claimed, 1);
+    }
+
+    #[tokio::test]
     async fn expired_key_packages_are_deleted_and_pending_intents_expire() {
         let state = test_state().await;
         let bob = register(&state, "Bob").await;
@@ -1947,6 +3235,732 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn router_enforces_headers_auth_body_limit_and_ip_rate_limit() {
+        let state = test_state().await;
+        let app = router(state, 100);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/devices")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+        assert_eq!(response.headers()["x-frame-options"], "DENY");
+        assert!(response.headers().contains_key("x-request-id"));
+
+        let oversized = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/auth/uuid/challenge")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(vec![b'x'; 385 * 1024]))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(oversized.headers()[header::CACHE_CONTROL], "no-store");
+
+        for _ in 0..5 {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/accounts")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        let limited = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/accounts")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(limited.headers()[header::RETRY_AFTER], "3600");
+        assert_eq!(limited.headers()["x-frame-options"], "DENY");
+        let body = to_bytes(limited.into_body(), 4096).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("RATE_LIMITED"));
+    }
+
+    #[tokio::test]
+    async fn totp_is_encrypted_required_rate_locked_and_recoverable() {
+        let state = test_state().await;
+        let device = register(&state, "TOTP device").await;
+        username(&state, &device, "totp_user").await;
+        let Json(setup) = setup_totp(State(state.clone()), device.headers.clone())
+            .await
+            .unwrap();
+        assert!(setup.otpauth_uri.contains("digits=6"));
+        let encrypted: Vec<u8> =
+            sqlx::query_scalar("SELECT encrypted_secret FROM account_totp WHERE account_id=?")
+                .bind(&device.account_id)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert!(
+            !encrypted
+                .windows(setup.secret.len())
+                .any(|window| window == setup.secret.as_bytes())
+        );
+        let mut secret = decrypt_totp_secret(&state, &encrypted).unwrap();
+        let code = totp_code(&secret, now() / 30);
+        secret.zeroize();
+        let Json(confirmed) = confirm_totp(
+            State(state.clone()),
+            device.headers.clone(),
+            Json(TotpCodeRequest { code: code.clone() }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(confirmed.recovery_codes.len(), 10);
+        sqlx::query("UPDATE account_totp SET last_accepted_step=NULL WHERE account_id=?")
+            .bind(&device.account_id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        let Json(challenge) = create_challenge(
+            State(state.clone()),
+            Json(CreateChallengeRequest {
+                account_uuid: device.account_uuid.clone(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(challenge.totp_required);
+        let challenge_bytes = STANDARD.decode(&challenge.challenge).unwrap();
+        let signature = device.signer.sign(&challenge_bytes);
+        let _ = complete_login(
+            State(state.clone()),
+            Json(CompleteLoginRequest {
+                account_uuid: device.account_uuid.clone(),
+                challenge_id: challenge.challenge_id,
+                device_id: Some(device.device_id.clone()),
+                device_name: None,
+                device_auth_public_key: STANDARD.encode(device.signer.verifying_key().as_bytes()),
+                signature: STANDARD.encode(signature.to_bytes()),
+                totp_code: Some(code),
+                recovery_code: None,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let Json(challenge) = create_challenge(
+            State(state.clone()),
+            Json(CreateChallengeRequest {
+                account_uuid: device.account_uuid.clone(),
+            }),
+        )
+        .await
+        .unwrap();
+        let challenge_bytes = STANDARD.decode(&challenge.challenge).unwrap();
+        let signature = device.signer.sign(&challenge_bytes);
+        for _ in 0..5 {
+            let result = complete_login(
+                State(state.clone()),
+                Json(CompleteLoginRequest {
+                    account_uuid: device.account_uuid.clone(),
+                    challenge_id: challenge.challenge_id.clone(),
+                    device_id: Some(device.device_id.clone()),
+                    device_name: None,
+                    device_auth_public_key: STANDARD
+                        .encode(device.signer.verifying_key().as_bytes()),
+                    signature: STANDARD.encode(signature.to_bytes()),
+                    totp_code: Some("invalid".into()),
+                    recovery_code: None,
+                }),
+            )
+            .await;
+            assert!(matches!(result, Err(AppError::Unauthorized)));
+        }
+        let locked_until: Option<i64> =
+            sqlx::query_scalar("SELECT locked_until FROM account_totp WHERE account_id=?")
+                .bind(&device.account_id)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert!(locked_until.is_some_and(|value| value > now()));
+        sqlx::query(
+            "UPDATE account_totp SET locked_until=NULL,failed_attempts=0 WHERE account_id=?",
+        )
+        .bind(&device.account_id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        disable_totp(
+            State(state.clone()),
+            device.headers.clone(),
+            Json(TotpCodeRequest {
+                code: confirmed.recovery_codes[0].clone(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(authenticate(&state, &device.headers).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn account_rejects_a_seventh_active_device() {
+        let state = test_state().await;
+        let first = register(&state, "First device").await;
+        for number in 2..=7 {
+            let Json(challenge) = create_challenge(
+                State(state.clone()),
+                Json(CreateChallengeRequest {
+                    account_uuid: first.account_uuid.clone(),
+                }),
+            )
+            .await
+            .unwrap();
+            let signer = SigningKey::generate(&mut OsRng);
+            let signature = signer.sign(&STANDARD.decode(challenge.challenge).unwrap());
+            let result = complete_login(
+                State(state.clone()),
+                Json(CompleteLoginRequest {
+                    account_uuid: first.account_uuid.clone(),
+                    challenge_id: challenge.challenge_id,
+                    device_id: None,
+                    device_name: Some(format!("Device {number}")),
+                    device_auth_public_key: STANDARD.encode(signer.verifying_key().as_bytes()),
+                    signature: STANDARD.encode(signature.to_bytes()),
+                    totp_code: None,
+                    recovery_code: None,
+                }),
+            )
+            .await;
+            if number <= 6 {
+                let _ = result.unwrap();
+            } else {
+                assert!(matches!(result, Err(AppError::Conflict(_))));
+            }
+        }
+        let active: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM devices WHERE account_id=? AND status='active'",
+        )
+        .bind(first.account_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(active, 6);
+    }
+
+    #[tokio::test]
+    async fn server_rejects_a_501st_account() {
+        let state = test_state().await;
+        let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        for number in 0..500 {
+            let account_id = Uuid::new_v4().to_string();
+            sqlx::query("INSERT INTO accounts(id,secret_hash,created_at) VALUES (?,?,?)")
+                .bind(&account_id)
+                .bind(sha256(format!("account-{number}").as_bytes()).as_slice())
+                .bind(now())
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        tx.commit().await.unwrap();
+
+        let result = create_account(State(state.clone())).await;
+        assert!(
+            matches!(result, Err(AppError::Conflict(message)) if message.contains("500 accounts"))
+        );
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM accounts")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 500);
+    }
+
+    #[tokio::test]
+    async fn new_device_creates_500_idempotent_lifecycle_jobs_visible_over_http() {
+        let state = test_state().await;
+        let owner = register(&state, "Owner device").await;
+        let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        for number in 0..500 {
+            let conversation_id = Uuid::new_v4().to_string();
+            sqlx::query("INSERT INTO conversations(id,kind,creator_device_id,name,created_at) VALUES (?,'group',?,?,?)")
+                .bind(&conversation_id).bind(&owner.device_id).bind(format!("Group {number}")).bind(now()).execute(&mut *tx).await.unwrap();
+            sqlx::query("INSERT INTO conversation_roles(conversation_id,account_id,role,state) VALUES (?,?,'owner','active')")
+                .bind(&conversation_id).bind(&owner.account_id).execute(&mut *tx).await.unwrap();
+            sqlx::query("INSERT INTO conversation_device_intervals(conversation_id,device_id,joined_seq,leaf_index) VALUES (?,?,0,0)")
+                .bind(&conversation_id).bind(&owner.device_id).execute(&mut *tx).await.unwrap();
+        }
+        tx.commit().await.unwrap();
+
+        let newcomer = enroll_existing_account(&state, &owner.account_uuid, "New device").await;
+        let jobs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM device_lifecycle_jobs WHERE device_id=? AND operation='add' AND state='pending'")
+            .bind(&newcomer.device_id).fetch_one(&state.pool).await.unwrap();
+        assert_eq!(jobs, 500);
+        let blocked: Option<i64> =
+            sqlx::query_scalar("SELECT delivery_blocked_at FROM devices WHERE id=?")
+                .bind(&newcomer.device_id)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert!(blocked.is_some());
+
+        let app = router(state.clone(), 0);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/device-lifecycle/requests")
+                    .header(
+                        header::AUTHORIZATION,
+                        owner.headers[header::AUTHORIZATION].clone(),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 2 * 1024 * 1024)
+            .await
+            .unwrap();
+        let jobs: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(jobs.len(), 500);
+        let failed_job_id = jobs[0]["id"].as_str().unwrap().to_owned();
+        update_lifecycle_job(
+            State(state.clone()),
+            owner.headers.clone(),
+            Path(failed_job_id.clone()),
+            Json(UpdateLifecycleJobRequest {
+                state: "failed".into(),
+                error: Some("injected per-conversation failure".into()),
+            }),
+        )
+        .await
+        .unwrap();
+        let states: (i64, i64) = sqlx::query_as("SELECT SUM(state='failed'),SUM(state='pending') FROM device_lifecycle_jobs WHERE device_id=?")
+            .bind(&newcomer.device_id).fetch_one(&state.pool).await.unwrap();
+        assert_eq!(states, (1, 499));
+        update_lifecycle_job(
+            State(state.clone()),
+            owner.headers.clone(),
+            Path(failed_job_id),
+            Json(UpdateLifecycleJobRequest {
+                state: "pending".into(),
+                error: None,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let Json(challenge) = create_challenge(
+            State(state.clone()),
+            Json(CreateChallengeRequest {
+                account_uuid: newcomer.account_uuid.clone(),
+            }),
+        )
+        .await
+        .unwrap();
+        let signature = newcomer
+            .signer
+            .sign(&STANDARD.decode(challenge.challenge).unwrap());
+        let _ = complete_login(
+            State(state.clone()),
+            Json(CompleteLoginRequest {
+                account_uuid: newcomer.account_uuid,
+                challenge_id: challenge.challenge_id,
+                device_id: Some(newcomer.device_id.clone()),
+                device_name: None,
+                device_auth_public_key: STANDARD.encode(newcomer.signer.verifying_key().as_bytes()),
+                signature: STANDARD.encode(signature.to_bytes()),
+                totp_code: None,
+                recovery_code: None,
+            }),
+        )
+        .await
+        .unwrap();
+        let jobs_after_relogin: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM device_lifecycle_jobs WHERE device_id=?")
+                .bind(newcomer.device_id)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(jobs_after_relogin, 500);
+    }
+
+    #[tokio::test]
+    async fn stale_device_is_delivery_blocked_and_gets_retryable_rejoin_work() {
+        let state = test_state().await;
+        let owner = register(&state, "Owner").await;
+        let Json(conversation) = create_conversation(
+            State(state.clone()),
+            owner.headers.clone(),
+            Json(CreateConversationRequest {
+                kind: ConversationKind::Group,
+                target_username: None,
+                name: Some("Lifecycle group".into()),
+            }),
+        )
+        .await
+        .unwrap();
+        let stale = enroll_existing_account(&state, &owner.account_uuid, "Stale").await;
+        let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        sqlx::query("DELETE FROM device_lifecycle_jobs WHERE device_id=?")
+            .bind(&stale.device_id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO conversation_device_intervals(conversation_id,device_id,joined_seq,leaf_index) VALUES (?,?,0,1)")
+            .bind(&conversation.id).bind(&stale.device_id).execute(&mut *tx).await.unwrap();
+        sqlx::query("UPDATE devices SET delivery_blocked_at=NULL,last_seen_at=? WHERE id=?")
+            .bind(now() - 31 * 86_400)
+            .bind(&stale.device_id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        let report = run_maintenance(
+            &state.pool,
+            RetentionPolicy {
+                message_seconds: 30 * 86_400,
+                welcome_seconds: 86_400,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.stale_devices, 1);
+        let job: (String, String) = sqlx::query_as("SELECT operation,reason FROM device_lifecycle_jobs WHERE device_id=? AND conversation_id=?")
+            .bind(&stale.device_id).bind(&conversation.id).fetch_one(&state.pool).await.unwrap();
+        assert_eq!(job, ("remove".into(), "stale_device".into()));
+        let result = list_events(
+            State(state),
+            stale.headers,
+            Query(EventsQuery {
+                after: Some(0),
+                limit: Some(10),
+            }),
+        )
+        .await;
+        assert!(matches!(result, Err(AppError::Forbidden)));
+    }
+
+    #[tokio::test]
+    async fn contacts_and_concurrent_direct_creation_are_idempotent() {
+        let state = test_state().await;
+        let alice = register(&state, "Alice").await;
+        let bob = register(&state, "Bob").await;
+        username(&state, &alice, "alice_user").await;
+        username(&state, &bob, "bob_user").await;
+        for (owner, target) in [(&alice, "bob_user"), (&bob, "alice_user")] {
+            let mut tasks = Vec::new();
+            for _ in 0..10 {
+                let state = state.clone();
+                let headers = owner.headers.clone();
+                let target = target.to_owned();
+                tasks.push(tokio::spawn(async move {
+                    add_contact(
+                        State(state),
+                        headers,
+                        Json(AddContactRequest {
+                            username: target,
+                            remark: "friend".into(),
+                        }),
+                    )
+                    .await
+                }));
+            }
+            for task in tasks {
+                let _ = task.await.unwrap().unwrap();
+            }
+        }
+        let contacts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM contacts")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(contacts, 2);
+
+        let mut tasks = Vec::new();
+        for number in 0..20 {
+            let state = state.clone();
+            let (headers, target) = if number % 2 == 0 {
+                (alice.headers.clone(), "bob_user")
+            } else {
+                (bob.headers.clone(), "alice_user")
+            };
+            tasks.push(tokio::spawn(async move {
+                create_conversation(
+                    State(state),
+                    headers,
+                    Json(CreateConversationRequest {
+                        kind: ConversationKind::Direct,
+                        target_username: Some(target.into()),
+                        name: None,
+                    }),
+                )
+                .await
+            }));
+        }
+        let mut ids = HashSet::new();
+        let mut created = 0;
+        for task in tasks {
+            let Json(conversation) = task.await.unwrap().unwrap();
+            ids.insert(conversation.id);
+            created += usize::from(conversation.created);
+        }
+        assert_eq!(ids.len(), 1);
+        assert_eq!(created, 1);
+        let pairs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM direct_conversation_pairs")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(pairs, 1);
+    }
+
+    #[tokio::test]
+    async fn concurrent_group_creation_produces_independent_owned_groups() {
+        let state = test_state().await;
+        let owner = register(&state, "Owner").await;
+        let mut tasks = Vec::new();
+        for number in 0..20 {
+            let state = state.clone();
+            let headers = owner.headers.clone();
+            tasks.push(tokio::spawn(async move {
+                create_conversation(
+                    State(state),
+                    headers,
+                    Json(CreateConversationRequest {
+                        kind: ConversationKind::Group,
+                        target_username: None,
+                        name: Some(format!("Concurrent group {number}")),
+                    }),
+                )
+                .await
+            }));
+        }
+        let mut ids = HashSet::new();
+        for task in tasks {
+            let Json(conversation) = task.await.unwrap().unwrap();
+            assert!(conversation.created);
+            ids.insert(conversation.id);
+        }
+        assert_eq!(ids.len(), 20);
+        let owned: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM conversation_roles WHERE account_id=? AND role='owner' AND state='active'",
+        )
+        .bind(owner.account_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(owned, 20);
+    }
+
+    #[tokio::test]
+    async fn router_blackbox_handles_concurrent_groups_and_repeated_contacts() {
+        let state = test_state().await;
+        let alice = register(&state, "Alice").await;
+        let bob = register(&state, "Bob").await;
+        username(&state, &alice, "blackbox_alice").await;
+        username(&state, &bob, "blackbox_bob").await;
+        let app = router(state.clone(), 0);
+        let authorization = alice.headers[header::AUTHORIZATION].clone();
+
+        let mut contact_tasks = Vec::new();
+        for _ in 0..20 {
+            let app = app.clone();
+            let authorization = authorization.clone();
+            contact_tasks.push(tokio::spawn(async move {
+                app.oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/contacts")
+                        .header(header::AUTHORIZATION, authorization)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::to_vec(&serde_json::json!({
+                                "username": "blackbox_bob",
+                                "remark": "friend"
+                            }))
+                            .unwrap(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+            }));
+        }
+        for task in contact_tasks {
+            assert_eq!(task.await.unwrap().status(), StatusCode::OK);
+        }
+        let contacts: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM contacts WHERE owner_account_id=? AND target_account_id=?",
+        )
+        .bind(&alice.account_id)
+        .bind(&bob.account_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(contacts, 1);
+
+        let mut group_tasks = Vec::new();
+        for number in 0..20 {
+            let app = app.clone();
+            let authorization = authorization.clone();
+            group_tasks.push(tokio::spawn(async move {
+                app.oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/conversations")
+                        .header(header::AUTHORIZATION, authorization)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::to_vec(&serde_json::json!({
+                                "kind": "group",
+                                "name": format!("Blackbox group {number}")
+                            }))
+                            .unwrap(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+            }));
+        }
+        let mut ids = HashSet::new();
+        for task in group_tasks {
+            let response = task.await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), 16 * 1024).await.unwrap();
+            let conversation: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(conversation["created"], true);
+            ids.insert(conversation["id"].as_str().unwrap().to_owned());
+        }
+        assert_eq!(ids.len(), 20);
+    }
+
+    #[tokio::test]
+    async fn concurrent_username_claim_has_one_winner_and_block_prevents_contact() {
+        let state = test_state().await;
+        let alice = register(&state, "Alice").await;
+        let bob = register(&state, "Bob").await;
+        let alice_task = tokio::spawn({
+            let state = state.clone();
+            let headers = alice.headers.clone();
+            async move {
+                set_username(
+                    State(state),
+                    headers,
+                    Json(SetUsernameRequest {
+                        username: "same_name".into(),
+                    }),
+                )
+                .await
+            }
+        });
+        let bob_task = tokio::spawn({
+            let state = state.clone();
+            let headers = bob.headers.clone();
+            async move {
+                set_username(
+                    State(state),
+                    headers,
+                    Json(SetUsernameRequest {
+                        username: "same_name".into(),
+                    }),
+                )
+                .await
+            }
+        });
+        let outcomes = [alice_task.await.unwrap(), bob_task.await.unwrap()];
+        assert_eq!(outcomes.iter().filter(|result| result.is_ok()).count(), 1);
+        let winner: String =
+            sqlx::query_scalar("SELECT id FROM accounts WHERE username_normalized='same_name'")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        let (blocker, blocked, blocked_name) = if winner == alice.account_id {
+            username(&state, &bob, "bob_unique").await;
+            (&alice, &bob, "bob_unique")
+        } else {
+            username(&state, &alice, "alice_unique").await;
+            (&bob, &alice, "alice_unique")
+        };
+        block_contact(
+            State(state.clone()),
+            blocker.headers.clone(),
+            Path(blocked_name.into()),
+        )
+        .await
+        .unwrap();
+        let result = add_contact(
+            State(state),
+            blocked.headers.clone(),
+            Json(AddContactRequest {
+                username: "same_name".into(),
+                remark: String::new(),
+            }),
+        )
+        .await;
+        assert!(matches!(result, Err(AppError::Forbidden)));
+    }
+
+    #[tokio::test]
+    async fn uuid_rotation_is_idempotent_and_records_a_security_event() {
+        let state = test_state().await;
+        let device = register(&state, "Rotation device").await;
+        let replacement = Uuid::new_v4().to_string();
+        for _ in 0..2 {
+            rotate_account_uuid(
+                State(state.clone()),
+                device.headers.clone(),
+                Json(RotateAccountUuidRequest {
+                    current_account_uuid: device.account_uuid.clone(),
+                    new_account_uuid: replacement.clone(),
+                }),
+            )
+            .await
+            .unwrap();
+        }
+        let old = create_challenge(
+            State(state.clone()),
+            Json(CreateChallengeRequest {
+                account_uuid: device.account_uuid,
+            }),
+        )
+        .await;
+        assert!(matches!(old, Err(AppError::Unauthorized)));
+        let _ = create_challenge(
+            State(state.clone()),
+            Json(CreateChallengeRequest {
+                account_uuid: replacement,
+            }),
+        )
+        .await
+        .unwrap();
+        let Json(events) = list_security_events(State(state), device.headers)
+            .await
+            .unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| event.kind == "account_uuid_rotated")
+        );
+    }
+
+    #[tokio::test]
     async fn maintenance_applies_retention_and_ack_rules() {
         let state = test_state().await;
         let device = register(&state, "Maintenance device").await;
@@ -1955,6 +3969,8 @@ mod tests {
             device.headers.clone(),
             Json(CreateConversationRequest {
                 kind: ConversationKind::Group,
+                target_username: None,
+                name: Some("Test group".into()),
             }),
         )
         .await
@@ -1986,6 +4002,12 @@ mod tests {
             .bind(&conversation.id)
             .bind(&device.device_id)
             .bind(old)
+            .bind(old)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO username_reservations(username_normalized,account_id,reserved_until) VALUES ('expired_name',?,?)")
+            .bind(&device.account_id)
             .bind(old)
             .execute(&state.pool)
             .await
@@ -2042,6 +4064,265 @@ mod tests {
         assert_eq!(report.application_events, 1);
         assert_eq!(report.acknowledged_commits, 1);
         assert_eq!(report.stale_intents, 1);
+        assert_eq!(report.expired_username_reservations, 1);
+    }
+
+    #[tokio::test]
+    async fn maximum_group_model_lists_500_accounts_and_3000_devices() {
+        let state = test_state().await;
+        let owner = register(&state, "Owner").await;
+        let Json(conversation) = create_conversation(
+            State(state.clone()),
+            owner.headers.clone(),
+            Json(CreateConversationRequest {
+                kind: ConversationKind::Group,
+                target_username: None,
+                name: Some("Test group".into()),
+            }),
+        )
+        .await
+        .unwrap();
+        let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let mut leaf_index = 1_i64;
+        for account_number in 0..500 {
+            let account_id = if account_number == 0 {
+                owner.account_id.clone()
+            } else {
+                let account_id = Uuid::new_v4().to_string();
+                sqlx::query("INSERT INTO accounts(id,secret_hash,created_at) VALUES (?,?,?)")
+                    .bind(&account_id)
+                    .bind(sha256(account_id.as_bytes()).as_slice())
+                    .bind(now())
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                sqlx::query("INSERT INTO conversation_roles(conversation_id,account_id,role,state) VALUES (?,?,'member','active')")
+                    .bind(&conversation.id)
+                    .bind(&account_id)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                account_id
+            };
+            let first_device = usize::from(account_number == 0);
+            for device_number in first_device..6 {
+                let device_id = Uuid::new_v4().to_string();
+                sqlx::query("INSERT INTO devices(id,account_id,name,auth_public_key,status,created_at,last_seen_at) VALUES (?,?,?,?, 'active',?,?)")
+                    .bind(&device_id)
+                    .bind(&account_id)
+                    .bind(format!("Device {account_number}-{device_number}"))
+                    .bind(sha256(device_id.as_bytes()).as_slice())
+                    .bind(now())
+                    .bind(now())
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                sqlx::query("INSERT INTO conversation_device_intervals(conversation_id,device_id,joined_seq,leaf_index) VALUES (?,?,0,?)")
+                    .bind(&conversation.id)
+                    .bind(device_id)
+                    .bind(leaf_index)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                leaf_index += 1;
+            }
+        }
+        tx.commit().await.unwrap();
+
+        let Json(members) = list_members(State(state), owner.headers, Path(conversation.id))
+            .await
+            .unwrap();
+        assert_eq!(members.len(), 3000);
+        assert_eq!(members.first().unwrap().leaf_index, 0);
+        assert_eq!(members.last().unwrap().leaf_index, 2999);
+    }
+
+    #[tokio::test]
+    async fn group_rejects_a_501st_account() {
+        let state = test_state().await;
+        let owner = register(&state, "Owner").await;
+        let Json(conversation) = create_conversation(
+            State(state.clone()),
+            owner.headers.clone(),
+            Json(CreateConversationRequest {
+                kind: ConversationKind::Group,
+                target_username: None,
+                name: Some("Full group".into()),
+            }),
+        )
+        .await
+        .unwrap();
+        let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        for account_number in 1..500 {
+            let account_id = Uuid::new_v4().to_string();
+            let device_id = Uuid::new_v4().to_string();
+            sqlx::query("INSERT INTO accounts(id,secret_hash,created_at) VALUES (?,?,?)")
+                .bind(&account_id)
+                .bind(sha256(account_id.as_bytes()).as_slice())
+                .bind(now())
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO devices(id,account_id,name,auth_public_key,status,created_at,last_seen_at) VALUES (?,?,?,?, 'active',?,?)")
+                .bind(&device_id)
+                .bind(&account_id)
+                .bind(format!("Member {account_number}"))
+                .bind(sha256(device_id.as_bytes()).as_slice())
+                .bind(now())
+                .bind(now())
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO conversation_roles(conversation_id,account_id,role,state) VALUES (?,?,'member','active')")
+                .bind(&conversation.id)
+                .bind(&account_id)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO conversation_device_intervals(conversation_id,device_id,joined_seq,leaf_index) VALUES (?,?,0,?)")
+                .bind(&conversation.id)
+                .bind(&device_id)
+                .bind(account_number)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        let outsider_account = Uuid::new_v4().to_string();
+        let outsider_device = Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO accounts(id,secret_hash,created_at) VALUES (?,?,?)")
+            .bind(&outsider_account)
+            .bind(sha256(outsider_account.as_bytes()).as_slice())
+            .bind(now())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO devices(id,account_id,name,auth_public_key,status,created_at,last_seen_at) VALUES (?,?,?,?,'active',?,?)")
+            .bind(&outsider_device)
+            .bind(&outsider_account)
+            .bind("Outsider")
+            .bind(sha256(outsider_device.as_bytes()).as_slice())
+            .bind(now())
+            .bind(now())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        let result = create_intent(
+            State(state),
+            owner.headers,
+            Path(conversation.id),
+            Json(CreateIntentRequest {
+                expected_epoch: 0,
+                delta: MembershipDelta {
+                    add_device_ids: vec![outsider_device.clone()],
+                    add_key_package_refs: [(outsider_device, "unused-at-limit".into())]
+                        .into_iter()
+                        .collect(),
+                    remove_device_ids: vec![],
+                },
+            }),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(AppError::Conflict(message)) if message.contains("500 accounts"))
+        );
+    }
+
+    #[tokio::test]
+    async fn conversation_list_exposes_group_owner_members_and_read_cursor() {
+        let state = test_state().await;
+        let owner = register(&state, "Owner").await;
+        username(&state, &owner, "group_owner").await;
+        let Json(conversation) = create_conversation(
+            State(state.clone()),
+            owner.headers.clone(),
+            Json(CreateConversationRequest {
+                kind: ConversationKind::Group,
+                target_username: None,
+                name: Some("Initial group".into()),
+            }),
+        )
+        .await
+        .unwrap();
+        update_conversation(
+            State(state.clone()),
+            owner.headers.clone(),
+            Path(conversation.id.clone()),
+            Json(UpdateConversationRequest {
+                name: "Renamed group".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        let Json(items) = list_conversations(State(state.clone()), owner.headers.clone())
+            .await
+            .unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name.as_deref(), Some("Renamed group"));
+        assert_eq!(items[0].owner_username.as_deref(), Some("group_owner"));
+        assert_eq!(items[0].member_count, 1);
+        assert_eq!(items[0].read_group_seq, 0);
+        let Json(members) = list_members(State(state), owner.headers, Path(conversation.id))
+            .await
+            .unwrap();
+        assert_eq!(members[0].username.as_deref(), Some("group_owner"));
+        assert_eq!(members[0].role, "owner");
+    }
+
+    #[tokio::test]
+    async fn sqlite_full_rolls_back_the_whole_event_transaction() {
+        let state = test_state().await;
+        let owner = register(&state, "Disk full owner").await;
+        let Json(conversation) = create_conversation(
+            State(state.clone()),
+            owner.headers,
+            Json(CreateConversationRequest {
+                kind: ConversationKind::Group,
+                target_username: None,
+                name: Some("Test group".into()),
+            }),
+        )
+        .await
+        .unwrap();
+        let mut connection = state.pool.acquire().await.unwrap();
+        let page_count: i64 = sqlx::query_scalar("PRAGMA page_count")
+            .fetch_one(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query(&format!("PRAGMA max_page_count={}", page_count + 1))
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        let mut tx = connection.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        sqlx::query("UPDATE conversations SET next_group_seq=next_group_seq+1 WHERE id=?")
+            .bind(&conversation.id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let result = sqlx::query("INSERT INTO events(event_id,conversation_id,group_seq,epoch,kind,sender_device_id,client_message_id,mls_blob,created_at) VALUES (?,?,1,0,'application',?,?,?,?)")
+            .bind(Uuid::new_v4().to_string())
+            .bind(&conversation.id)
+            .bind(&owner.device_id)
+            .bind(Uuid::new_v4().to_string())
+            .bind(vec![0_u8; 1024 * 1024])
+            .bind(now())
+            .execute(&mut *tx)
+            .await;
+        assert!(result.is_err());
+        drop(tx);
+        let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(events, 0);
+        let next_group_seq: i64 =
+            sqlx::query_scalar("SELECT next_group_seq FROM conversations WHERE id=?")
+                .bind(conversation.id)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(next_group_seq, 1);
     }
 
     #[tokio::test]
@@ -2053,6 +4334,8 @@ mod tests {
             owner.headers.clone(),
             Json(CreateConversationRequest {
                 kind: ConversationKind::Group,
+                target_username: None,
+                name: Some("Test group".into()),
             }),
         )
         .await
@@ -2097,7 +4380,9 @@ mod tests {
             State(state.clone()),
             alice.headers.clone(),
             Json(CreateConversationRequest {
-                kind: ConversationKind::Direct,
+                kind: ConversationKind::Group,
+                target_username: None,
+                name: Some("Test group".into()),
             }),
         )
         .await
@@ -2142,6 +4427,112 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lifecycle_add_completes_only_after_welcome_ack() {
+        let state = test_state().await;
+        let alice = register(&state, "Alice").await;
+        let bob = register(&state, "Bob").await;
+        let Json(conversation) = create_conversation(
+            State(state.clone()),
+            alice.headers.clone(),
+            Json(CreateConversationRequest {
+                kind: ConversationKind::Group,
+                target_username: None,
+                name: Some("Lifecycle commit".into()),
+            }),
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE devices SET delivery_blocked_at=? WHERE id=?")
+            .bind(now())
+            .bind(&bob.device_id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let job_id = Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO device_lifecycle_jobs(id,account_id,device_id,conversation_id,operation,reason,state,created_at,updated_at) VALUES (?,?,?,?,'add','new_device','pending',?,?)")
+            .bind(&job_id).bind(&bob.account_id).bind(&bob.device_id).bind(&conversation.id).bind(now()).bind(now()).execute(&state.pool).await.unwrap();
+        let (commit, welcome, _, reference) = mls_wire_messages(&conversation.id, &bob.device_id);
+        insert_claimed_package(&state, &bob.device_id, &reference).await;
+        let Json(intent) = create_intent(
+            State(state.clone()),
+            alice.headers.clone(),
+            Path(conversation.id.clone()),
+            Json(CreateIntentRequest {
+                expected_epoch: 0,
+                delta: MembershipDelta {
+                    add_device_ids: vec![bob.device_id.clone()],
+                    add_key_package_refs: [(bob.device_id.clone(), reference)]
+                        .into_iter()
+                        .collect(),
+                    remove_device_ids: vec![],
+                },
+            }),
+        )
+        .await
+        .unwrap();
+        let _ = submit_commit(
+            State(state.clone()),
+            alice.headers,
+            Path(conversation.id.clone()),
+            Json(SubmitCommitRequest {
+                request_id: Uuid::new_v4().to_string(),
+                intent_id: intent.intent_id,
+                expected_epoch: 0,
+                mls_public_message: commit,
+                welcomes: vec![WelcomeInput {
+                    target_device_id: bob.device_id.clone(),
+                    blob: welcome,
+                }],
+            }),
+        )
+        .await
+        .unwrap();
+        let state_before_ack: String =
+            sqlx::query_scalar("SELECT state FROM device_lifecycle_jobs WHERE id=?")
+                .bind(&job_id)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(state_before_ack, "welcome_pending");
+        assert!(matches!(
+            list_events(
+                State(state.clone()),
+                bob.headers.clone(),
+                Query(EventsQuery {
+                    after: Some(0),
+                    limit: Some(10)
+                })
+            )
+            .await,
+            Err(AppError::Forbidden)
+        ));
+        let Json(welcomes) = list_welcomes(State(state.clone()), bob.headers.clone())
+            .await
+            .unwrap();
+        ack_welcome(
+            State(state.clone()),
+            bob.headers,
+            Path(welcomes[0].id.clone()),
+        )
+        .await
+        .unwrap();
+        let completed: String =
+            sqlx::query_scalar("SELECT state FROM device_lifecycle_jobs WHERE id=?")
+                .bind(job_id)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(completed, "completed");
+        let blocked: Option<i64> =
+            sqlx::query_scalar("SELECT delivery_blocked_at FROM devices WHERE id=?")
+                .bind(bob.device_id)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert!(blocked.is_none());
+    }
+
+    #[tokio::test]
     async fn text_delivery_is_idempotent_and_respects_membership() {
         let state = test_state().await;
         let alice = register(&state, "Alice laptop").await;
@@ -2150,7 +4541,9 @@ mod tests {
             State(state.clone()),
             alice.headers.clone(),
             Json(CreateConversationRequest {
-                kind: ConversationKind::Direct,
+                kind: ConversationKind::Group,
+                target_username: None,
+                name: Some("Test group".into()),
             }),
         )
         .await
@@ -2252,6 +4645,8 @@ mod tests {
             alice.headers.clone(),
             Json(CreateConversationRequest {
                 kind: ConversationKind::Group,
+                target_username: None,
+                name: Some("Test group".into()),
             }),
         )
         .await

@@ -8,6 +8,7 @@ license.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 base64.workspace = true
+chacha20poly1305.workspace = true
 chrono.workspace = true
 clap.workspace = true
 dodomls-domain = { path = "../domain" }
@@ -23,13 +24,16 @@ qrcode.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+sha1.workspace = true
 sqlx.workspace = true
 tokio.workspace = true
+tower.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 tls_codec = { workspace = true, features = ["derive"] }
 uuid.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 openmls_basic_credential.workspace = true

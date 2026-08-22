@@ -1,6 +1,6 @@
 /target/
+/fuzz/target/
 *.db
 *.db-shm
 *.db-wal
 .env
-

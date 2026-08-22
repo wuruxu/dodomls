@@ -80,6 +80,38 @@ enum Command {
     KeyPackages,
     /// List devices attached to this account.
     Devices,
+    /// Show this account's per-conversation device lifecycle progress.
+    DeviceLifecycle,
+    /// Show add/remove lifecycle work assigned to conversations owned by this device.
+    LifecycleRequests,
+    /// Execute pending lifecycle Add/Remove Commits; failures remain retryable.
+    ProcessLifecycle,
+    /// Show the newest account security events.
+    SecurityEvents,
+    /// Replace the UUID login secret with a user-supplied UUIDv4.
+    RotateUuid {
+        #[arg(long, env = "DODOMLS_NEW_ACCOUNT_UUID")]
+        new_account_uuid: String,
+    },
+    /// Show the server-side username and TOTP status.
+    Profile,
+    /// Set or change the globally unique system username.
+    SetUsername {
+        #[arg(long)]
+        username: String,
+    },
+    /// Generate a pending TOTP secret and authenticator QR payload.
+    TotpSetup,
+    /// Confirm TOTP and print one-time recovery codes.
+    TotpConfirm {
+        #[arg(long, env = "DODOMLS_TOTP_CODE")]
+        code: String,
+    },
+    /// Disable TOTP using a current code or recovery code; all sessions are revoked.
+    TotpDisable {
+        #[arg(long, env = "DODOMLS_TOTP_CODE")]
+        code: String,
+    },
     /// Revoke one device on this account and request MLS removal from its conversations.
     RevokeDevice {
         #[arg(long)]
@@ -89,6 +121,10 @@ enum Command {
     Create {
         #[arg(long, value_enum, default_value_t = Kind::Direct)]
         kind: Kind,
+        #[arg(long)]
+        username: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
     },
     /// Add every active device of an account that currently has a KeyPackage.
     Invite {
@@ -138,8 +174,10 @@ enum Command {
         #[arg(long)]
         conversation: String,
     },
-    /// List local conversations, names and unread counts without contacting the server.
+    /// List server conversations, membership summary, last event and read cursor.
     Conversations,
+    /// List local conversations, names and unread counts without contacting the server.
+    LocalConversations,
     /// Show local decrypted message history and mark the conversation as read.
     History {
         #[arg(long)]
@@ -147,8 +185,41 @@ enum Command {
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
-    /// List locally configured contact aliases.
+    /// List server-side contacts, remarks and block state.
     Contacts,
+    /// List locally configured account aliases.
+    LocalAliases,
+    /// Add a contact by unique username; repeated calls update the same contact.
+    AddContact {
+        #[arg(long)]
+        username: String,
+        #[arg(long, default_value = "")]
+        remark: String,
+    },
+    /// Update one contact remark.
+    UpdateContact {
+        #[arg(long)]
+        username: String,
+        #[arg(long)]
+        remark: String,
+    },
+    /// Delete one contact relation.
+    DeleteContact {
+        #[arg(long)]
+        username: String,
+    },
+    /// Block an account by username.
+    BlockContact {
+        #[arg(long)]
+        username: String,
+    },
+    /// Rename a server-side group; owner only.
+    RenameGroup {
+        #[arg(long)]
+        conversation: String,
+        #[arg(long)]
+        name: String,
+    },
     /// Set a local alias for an account.
     SetAlias {
         #[arg(long)]
@@ -742,6 +813,16 @@ async fn challenge_login(
         Some(json!({"account_uuid": account_uuid})),
     )
     .await?;
+    let totp_required = challenge
+        .get("totp_required")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let totp_code = std::env::var("DODOMLS_TOTP_CODE").ok();
+    let recovery_code = std::env::var("DODOMLS_TOTP_RECOVERY_CODE").ok();
+    ensure!(
+        !totp_required || totp_code.is_some() || recovery_code.is_some(),
+        "this account requires TOTP; set DODOMLS_TOTP_CODE or DODOMLS_TOTP_RECOVERY_CODE"
+    );
     let challenge_bytes = STANDARD.decode(field(&challenge, "challenge")?)?;
     let signature = signer.sign(&challenge_bytes);
     request(
@@ -755,7 +836,9 @@ async fn challenge_login(
             "device_id": device_id,
             "device_name": device_name,
             "device_auth_public_key": STANDARD.encode(signer.verifying_key().as_bytes()),
-            "signature": STANDARD.encode(signature.to_bytes())
+            "signature": STANDARD.encode(signature.to_bytes()),
+            "totp_code": totp_code,
+            "recovery_code": recovery_code
         })),
     )
     .await
@@ -1121,23 +1204,27 @@ async fn receive_welcomes(http: &Client, local: &mut LocalClient) -> anyhow::Res
         let id = field(welcome, "id")?;
         let conversation_id = field(welcome, "conversation_id")?;
         let event_id = field(welcome, "event_id")?;
-        if !local.state.conversations.contains_key(&conversation_id) {
-            let message = MlsMessageIn::tls_deserialize_exact(
-                STANDARD.decode(field(welcome, "welcome_blob")?)?,
-            )?;
-            let body = match message.extract() {
-                MlsMessageBodyIn::Welcome(value) => value,
-                _ => bail!("server returned a non-Welcome message"),
-            };
-            StagedWelcome::new_from_welcome(&local.provider, &ciphertext_config(), body, None)?
-                .into_group(&local.provider)?;
-            local.state.conversations.insert(
-                conversation_id.clone(),
-                LocalConversation {
-                    kind: "unknown".into(),
-                },
-            );
+        // A Welcome for an existing id is an authoritative rejoin. Replace stale local MLS
+        // state before ACKing it so delivery cannot resume against an obsolete epoch tree.
+        if local.state.conversations.contains_key(&conversation_id)
+            && let Ok(mut group) = load_group(local, &conversation_id)
+        {
+            group.delete(local.provider.storage())?;
         }
+        let message =
+            MlsMessageIn::tls_deserialize_exact(STANDARD.decode(field(welcome, "welcome_blob")?)?)?;
+        let body = match message.extract() {
+            MlsMessageBodyIn::Welcome(value) => value,
+            _ => bail!("server returned a non-Welcome message"),
+        };
+        StagedWelcome::new_from_welcome(&local.provider, &ciphertext_config(), body, None)?
+            .into_group(&local.provider)?;
+        local.state.conversations.insert(
+            conversation_id.clone(),
+            LocalConversation {
+                kind: "unknown".into(),
+            },
+        );
         local.state.seen_event_ids.insert(event_id);
         accepted.push(id);
     }
@@ -1357,6 +1444,9 @@ async fn do_sync(
     save(path, password, local)?;
     ack_welcomes(http, local, &welcome_ids).await?;
     ack_cursor(http, local).await?;
+    if let Err(error) = process_lifecycle_jobs(http, local, path, password).await {
+        eprintln!("automatic lifecycle processing deferred: {error:#}");
+    }
     Ok(messages)
 }
 
@@ -1446,6 +1536,189 @@ async fn fetch_removal_requests(http: &Client, local: &LocalClient) -> anyhow::R
         .as_array()
         .cloned()
         .context("membership removal response is not an array")
+}
+
+async fn fetch_lifecycle_requests(
+    http: &Client,
+    local: &LocalClient,
+) -> anyhow::Result<Vec<Value>> {
+    let response = request(
+        http,
+        Method::GET,
+        format!("{}/v1/device-lifecycle/requests", local.state.server),
+        Some(&local.state.access_token),
+        None,
+    )
+    .await?;
+    response
+        .as_array()
+        .cloned()
+        .context("device lifecycle response is not an array")
+}
+
+async fn report_lifecycle_failure(
+    http: &Client,
+    local: &LocalClient,
+    job_id: &str,
+    error: &str,
+) -> anyhow::Result<()> {
+    request(
+        http,
+        Method::PATCH,
+        format!("{}/v1/device-lifecycle/jobs/{job_id}", local.state.server),
+        Some(&local.state.access_token),
+        Some(json!({"state":"failed","error":error.chars().take(512).collect::<String>()})),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn queue_add_commit(
+    http: &Client,
+    local: &mut LocalClient,
+    path: &Path,
+    password: &str,
+    conversation_id: &str,
+    target_device_ids: &[String],
+) -> anyhow::Result<()> {
+    ensure!(
+        !target_device_ids.is_empty(),
+        "no devices selected for addition"
+    );
+    ensure!(
+        !local
+            .state
+            .pending_commits
+            .iter()
+            .any(|pending| pending.conversation_id == conversation_id),
+        "conversation already has a pending Commit; run retry first"
+    );
+    let claimed = request(
+        http,
+        Method::POST,
+        format!("{}/v1/key-packages/claim", local.state.server),
+        Some(&local.state.access_token),
+        Some(json!({"device_ids":target_device_ids})),
+    )
+    .await?;
+    let packages = claimed
+        .as_array()
+        .context("claim response is not an array")?;
+    ensure!(
+        packages.len() == target_device_ids.len(),
+        "one or more lifecycle devices have no available KeyPackage"
+    );
+    let mut device_ids = Vec::new();
+    let mut references = BTreeMap::new();
+    let mut validated = Vec::new();
+    for package in packages {
+        let device_id = field(package, "device_id")?;
+        references.insert(device_id.clone(), field(package, "ref_hash")?);
+        device_ids.push(device_id);
+        validated.push(
+            KeyPackageIn::tls_deserialize_exact(STANDARD.decode(field(package, "blob")?)?)?
+                .validate(local.provider.crypto(), ProtocolVersion::Mls10)?,
+        );
+    }
+    let mut group = load_group(local, conversation_id)?;
+    group.set_configuration(local.provider.storage(), &plaintext_join_config())?;
+    let expected_epoch = group.epoch().as_u64();
+    let (commit, welcome, _) =
+        group.add_members(&local.provider, &local.state.mls_signer, &validated)?;
+    let intent = request(
+        http,
+        Method::POST,
+        format!(
+            "{}/v1/conversations/{conversation_id}/membership-intents",
+            local.state.server
+        ),
+        Some(&local.state.access_token),
+        Some(json!({
+            "expected_epoch": expected_epoch,
+            "delta": {
+                "add_device_ids": device_ids,
+                "add_key_package_refs": references,
+                "remove_device_ids": []
+            }
+        })),
+    )
+    .await?;
+    let welcome_blob = STANDARD.encode(welcome.tls_serialize_detached()?);
+    let welcomes = device_ids
+        .into_iter()
+        .map(|target_device_id| PendingWelcome {
+            target_device_id,
+            blob: welcome_blob.clone(),
+        })
+        .collect();
+    local.state.pending_commits.push(PendingCommit {
+        conversation_id: conversation_id.into(),
+        request_id: Uuid::new_v4().to_string(),
+        intent_id: field(&intent, "intent_id")?,
+        expected_epoch,
+        blob: STANDARD.encode(commit.tls_serialize_detached()?),
+        welcomes,
+    });
+    save(path, password, local)
+}
+
+async fn process_lifecycle_jobs(
+    http: &Client,
+    local: &mut LocalClient,
+    path: &Path,
+    password: &str,
+) -> anyhow::Result<(usize, usize)> {
+    let jobs = fetch_lifecycle_requests(http, local).await?;
+    let mut completed = 0_usize;
+    let mut failed = 0_usize;
+    for job in jobs {
+        let job_id = field(&job, "id")?;
+        let conversation_id = field(&job, "conversation_id")?;
+        let device_id = field(&job, "device_id")?;
+        let operation = field(&job, "operation")?;
+        let queued = match operation.as_str() {
+            "add" => {
+                queue_add_commit(
+                    http,
+                    local,
+                    path,
+                    password,
+                    &conversation_id,
+                    std::slice::from_ref(&device_id),
+                )
+                .await
+            }
+            "remove" => {
+                queue_remove_commit(
+                    http,
+                    local,
+                    path,
+                    password,
+                    &conversation_id,
+                    std::slice::from_ref(&device_id),
+                )
+                .await
+            }
+            value => bail!("unsupported lifecycle operation {value}"),
+        };
+        let outcome = match queued {
+            Ok(()) => flush_commits(http, local).await.map(|_| ()),
+            Err(error) => Err(error),
+        };
+        save(path, password, local)?;
+        match outcome {
+            Ok(()) => completed += 1,
+            Err(error) => {
+                failed += 1;
+                let message = format!("{error:#}");
+                let _ = report_lifecycle_failure(http, local, &job_id, &message).await;
+                eprintln!(
+                    "lifecycle_failed job={job_id} conversation={conversation_id}: {message}"
+                );
+            }
+        }
+    }
+    Ok((completed, failed))
 }
 
 async fn queue_remove_commit(
@@ -2201,7 +2474,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     match &args.command {
-        Command::Conversations => {
+        Command::LocalConversations => {
             print_conversations(&local.state);
             return Ok(());
         }
@@ -2223,7 +2496,7 @@ async fn main() -> anyhow::Result<()> {
             }
             return Ok(());
         }
-        Command::Contacts => {
+        Command::LocalAliases => {
             for (account_id, alias) in &local.state.contact_aliases {
                 println!("{alias} account_id={account_id}");
             }
@@ -2347,6 +2620,211 @@ async fn main() -> anyhow::Result<()> {
             .await?;
             println!("{}", serde_json::to_string_pretty(&devices)?);
         }
+        Command::DeviceLifecycle => {
+            let jobs = request(
+                &http,
+                Method::GET,
+                format!("{}/v1/device-lifecycle/jobs", local.state.server),
+                Some(&local.state.access_token),
+                None,
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&jobs)?);
+        }
+        Command::LifecycleRequests => {
+            let jobs = fetch_lifecycle_requests(&http, &local).await?;
+            println!("{}", serde_json::to_string_pretty(&jobs)?);
+        }
+        Command::ProcessLifecycle => {
+            flush_all(&http, &mut local).await?;
+            let welcome_ids = receive_welcomes(&http, &mut local).await?;
+            let messages = sync_events(&http, &mut local, None).await?;
+            save(&args.state, password, &mut local)?;
+            ack_welcomes(&http, &local, &welcome_ids).await?;
+            ack_cursor(&http, &local).await?;
+            for message in messages {
+                println!("{message}");
+            }
+            let (completed, failed) =
+                process_lifecycle_jobs(&http, &mut local, &args.state, password).await?;
+            println!("lifecycle_completed={completed} lifecycle_failed={failed}");
+        }
+        Command::SecurityEvents => {
+            let events = request(
+                &http,
+                Method::GET,
+                format!("{}/v1/account/security-events", local.state.server),
+                Some(&local.state.access_token),
+                None,
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&events)?);
+        }
+        Command::RotateUuid { new_account_uuid } => {
+            let replacement =
+                Uuid::parse_str(&new_account_uuid).context("new_account_uuid must be UUID")?;
+            ensure!(
+                replacement.get_version_num() == 4,
+                "new_account_uuid must be UUIDv4"
+            );
+            request(
+                &http,
+                Method::POST,
+                format!("{}/v1/account/uuid/rotate", local.state.server),
+                Some(&local.state.access_token),
+                Some(json!({
+                    "current_account_uuid":local.state.account_uuid,
+                    "new_account_uuid":replacement.to_string()
+                })),
+            )
+            .await?;
+            local.state.account_uuid = replacement.to_string();
+            save(&args.state, password, &mut local)?;
+            println!("account_uuid_rotated=true");
+            println!("warning=replace every stored copy of the old UUID now");
+        }
+        Command::Profile => {
+            let profile = request(
+                &http,
+                Method::GET,
+                format!("{}/v1/account/profile", local.state.server),
+                Some(&local.state.access_token),
+                None,
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&profile)?);
+        }
+        Command::SetUsername { username } => {
+            let profile = request(
+                &http,
+                Method::PATCH,
+                format!("{}/v1/account/profile", local.state.server),
+                Some(&local.state.access_token),
+                Some(json!({"username":username})),
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&profile)?);
+        }
+        Command::TotpSetup => {
+            let setup = request(
+                &http,
+                Method::POST,
+                format!("{}/v1/account/totp/setup", local.state.server),
+                Some(&local.state.access_token),
+                None,
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&setup)?);
+            println!(
+                "warning=save the secret securely; it will not be shown again after confirmation"
+            );
+        }
+        Command::TotpConfirm { code } => {
+            let confirmed = request(
+                &http,
+                Method::POST,
+                format!("{}/v1/account/totp/confirm", local.state.server),
+                Some(&local.state.access_token),
+                Some(json!({"code":code})),
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&confirmed)?);
+            println!(
+                "warning=store every recovery code offline; each is shown once and works once"
+            );
+        }
+        Command::TotpDisable { code } => {
+            request(
+                &http,
+                Method::POST,
+                format!("{}/v1/account/totp/disable", local.state.server),
+                Some(&local.state.access_token),
+                Some(json!({"code":code})),
+            )
+            .await?;
+            println!("totp_disabled=true");
+            println!("sessions_revoked=true; run login again");
+        }
+        Command::Contacts => {
+            let contacts = request(
+                &http,
+                Method::GET,
+                format!("{}/v1/contacts", local.state.server),
+                Some(&local.state.access_token),
+                None,
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&contacts)?);
+        }
+        Command::AddContact { username, remark } => {
+            let contact = request(
+                &http,
+                Method::POST,
+                format!("{}/v1/contacts", local.state.server),
+                Some(&local.state.access_token),
+                Some(json!({"username":username,"remark":remark})),
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&contact)?);
+        }
+        Command::UpdateContact { username, remark } => {
+            let contact = request(
+                &http,
+                Method::PATCH,
+                format!("{}/v1/contacts/{username}", local.state.server),
+                Some(&local.state.access_token),
+                Some(json!({"remark":remark})),
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&contact)?);
+        }
+        Command::DeleteContact { username } => {
+            request(
+                &http,
+                Method::DELETE,
+                format!("{}/v1/contacts/{username}", local.state.server),
+                Some(&local.state.access_token),
+                None,
+            )
+            .await?;
+            println!("contact_deleted={username}");
+        }
+        Command::BlockContact { username } => {
+            request(
+                &http,
+                Method::POST,
+                format!("{}/v1/contacts/{username}/block", local.state.server),
+                Some(&local.state.access_token),
+                None,
+            )
+            .await?;
+            println!("contact_blocked={username}");
+        }
+        Command::Conversations => {
+            let conversations = request(
+                &http,
+                Method::GET,
+                format!("{}/v1/conversations", local.state.server),
+                Some(&local.state.access_token),
+                None,
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&conversations)?);
+        }
+        Command::RenameGroup { conversation, name } => {
+            request(
+                &http,
+                Method::PATCH,
+                format!(
+                    "{}/v1/conversations/{conversation}/state",
+                    local.state.server
+                ),
+                Some(&local.state.access_token),
+                Some(json!({"name":name})),
+            )
+            .await?;
+            println!("group_renamed={conversation}");
+        }
         Command::RevokeDevice { device_id } => {
             request(
                 &http,
@@ -2363,16 +2841,33 @@ async fn main() -> anyhow::Result<()> {
                 );
             }
         }
-        Command::Create { kind } => {
+        Command::Create {
+            kind,
+            username,
+            name,
+        } => {
+            ensure!(
+                !matches!(kind, Kind::Direct) || username.is_some(),
+                "direct conversation requires --username"
+            );
             let response = request(
                 &http,
                 Method::POST,
                 format!("{}/v1/conversations", local.state.server),
                 Some(&local.state.access_token),
-                Some(json!({"kind": kind.as_str()})),
+                Some(json!({"kind": kind.as_str(),"target_username":username,"name":name})),
             )
             .await?;
             let id = field(&response, "id")?;
+            let created = response
+                .get("created")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            if !created {
+                println!("conversation_id={id}");
+                println!("created=false; wait for the winning creator's MLS Welcome");
+                return Ok(());
+            }
             MlsGroup::new_with_group_id(
                 &local.provider,
                 &local.state.mls_signer,
@@ -2605,9 +3100,9 @@ async fn main() -> anyhow::Result<()> {
         | Command::Init { .. }
         | Command::Status
         | Command::Login
-        | Command::Conversations
+        | Command::LocalConversations
         | Command::History { .. }
-        | Command::Contacts
+        | Command::LocalAliases
         | Command::SetAlias { .. }
         | Command::RemoveAlias { .. }
         | Command::SetConversationName { .. }

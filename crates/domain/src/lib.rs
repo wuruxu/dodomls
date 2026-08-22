@@ -97,6 +97,7 @@ pub struct CreateChallengeResponse {
     pub challenge_id: String,
     pub challenge: String,
     pub expires_at: i64,
+    pub totp_required: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -107,6 +108,10 @@ pub struct CompleteLoginRequest {
     pub device_name: Option<String>,
     pub device_auth_public_key: String,
     pub signature: String,
+    #[serde(default)]
+    pub totp_code: Option<String>,
+    #[serde(default)]
+    pub recovery_code: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -122,6 +127,35 @@ pub struct RefreshRequest {
     pub refresh_token: String,
 }
 
+#[derive(Debug, Serialize)]
+pub struct AccountProfile {
+    pub account_id: String,
+    pub username: Option<String>,
+    pub totp_enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SetUsernameRequest {
+    pub username: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TotpSetupResponse {
+    pub secret: String,
+    pub otpauth_uri: String,
+    pub qr_svg: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TotpCodeRequest {
+    pub code: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TotpConfirmResponse {
+    pub recovery_codes: Vec<String>,
+}
+
 #[derive(Debug, Serialize, sqlx::FromRow)]
 pub struct DeviceView {
     pub id: String,
@@ -129,6 +163,66 @@ pub struct DeviceView {
     pub status: String,
     pub created_at: i64,
     pub last_seen_at: i64,
+    pub delivery_blocked_at: Option<i64>,
+    pub mls_removed_at: Option<i64>,
+    pub token_revoked: bool,
+    pub delivery_blocked: bool,
+    pub mls_removed: bool,
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct DeviceLifecycleJobView {
+    pub id: String,
+    pub account_id: String,
+    pub device_id: String,
+    pub device_name: String,
+    pub conversation_id: String,
+    pub conversation_name: Option<String>,
+    pub operation: String,
+    pub reason: String,
+    pub state: String,
+    pub attempts: i64,
+    pub last_error: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub completed_at: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DeviceLifecycleSummary {
+    pub device_id: String,
+    pub device_status: String,
+    pub total: i64,
+    pub pending: i64,
+    pub in_progress: i64,
+    pub welcome_pending: i64,
+    pub completed: i64,
+    pub failed: i64,
+    pub token_revoked: bool,
+    pub delivery_blocked: bool,
+    pub mls_removed: bool,
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct SecurityEventView {
+    pub id: String,
+    pub kind: String,
+    pub actor_device_id: Option<String>,
+    pub detail_json: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateLifecycleJobRequest {
+    pub state: String,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RotateAccountUuidRequest {
+    pub current_account_uuid: String,
+    pub new_account_uuid: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -145,7 +239,10 @@ pub struct KeyPackageInput {
 
 #[derive(Debug, Deserialize)]
 pub struct ClaimKeyPackagesRequest {
+    #[serde(default)]
     pub account_ids: Vec<String>,
+    #[serde(default)]
+    pub device_ids: Vec<String>,
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
@@ -184,6 +281,10 @@ impl ConversationKind {
 #[derive(Debug, Deserialize)]
 pub struct CreateConversationRequest {
     pub kind: ConversationKind,
+    #[serde(default)]
+    pub target_username: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -193,17 +294,66 @@ pub struct ConversationState {
     pub current_epoch: i64,
     pub next_group_seq: i64,
     pub role: String,
+    pub created: bool,
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
 pub struct ConversationMemberView {
     pub account_id: String,
+    pub username: Option<String>,
     pub device_id: String,
     pub device_name: String,
     pub device_status: String,
     pub role: String,
     pub leaf_index: i64,
     pub joined_seq: i64,
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct ConversationListItem {
+    pub id: String,
+    pub kind: String,
+    pub name: Option<String>,
+    pub owner_account_id: String,
+    pub owner_username: Option<String>,
+    pub member_count: i64,
+    pub last_group_seq: Option<i64>,
+    pub last_event_kind: Option<String>,
+    pub last_event_at: Option<i64>,
+    pub read_group_seq: i64,
+    pub unread_events: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateConversationRequest {
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ConversationAckRequest {
+    pub group_seq: i64,
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct ContactView {
+    pub account_id: String,
+    pub username: Option<String>,
+    pub remark: String,
+    pub state: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AddContactRequest {
+    pub username: String,
+    #[serde(default)]
+    pub remark: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateContactRequest {
+    pub remark: String,
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
