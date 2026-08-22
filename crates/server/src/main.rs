@@ -1,7 +1,7 @@
 use anyhow::Context;
 use axum::{
     Json, Router,
-    body::Body,
+    body::{Body, Bytes},
     extract::{
         ConnectInfo, Path, Query, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
@@ -9,7 +9,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, Request, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
-    routing::{delete, get, patch, post},
+    routing::{delete, get, patch, post, put},
 };
 use base64::{
     Engine as _,
@@ -34,6 +34,7 @@ use sqlx::{Row, SqlitePool};
 use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
+    path::{Path as FilePath, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicI64, AtomicU64, Ordering},
@@ -75,6 +76,8 @@ struct Config {
     account_rate_limit_per_minute: u64,
     #[arg(long, env = "TRUSTED_PROXY_IPS", value_delimiter = ',')]
     trusted_proxy_ips: Vec<IpAddr>,
+    #[arg(long, env = "ATTACHMENT_DIR", default_value = "dodomls-media")]
+    attachment_dir: PathBuf,
 }
 
 #[derive(Clone)]
@@ -88,6 +91,7 @@ struct AppState {
     account_rate_limit_per_minute: u64,
     trusted_proxy_ips: Arc<HashSet<IpAddr>>,
     totp_encryption_key: Arc<[u8; 32]>,
+    attachment_dir: Arc<PathBuf>,
 }
 
 #[derive(Default)]
@@ -212,9 +216,11 @@ async fn main() -> anyhow::Result<()> {
         account_rate_limit_per_minute: config.account_rate_limit_per_minute,
         trusted_proxy_ips: Arc::new(config.trusted_proxy_ips.into_iter().collect()),
         totp_encryption_key: Arc::new(totp_encryption_key),
+        attachment_dir: Arc::new(config.attachment_dir),
     };
     let cleanup_pool = state.pool.clone();
     let cleanup_metrics = state.metrics.clone();
+    let cleanup_attachment_dir = state.attachment_dir.clone();
     let cleanup_interval =
         std::time::Duration::from_secs(config.maintenance_interval_seconds.max(1));
     let retention = RetentionPolicy {
@@ -230,6 +236,12 @@ async fn main() -> anyhow::Result<()> {
                 .fetch_add(1, Ordering::Relaxed);
             match run_maintenance(&cleanup_pool, retention).await {
                 Ok(report) => {
+                    if let Err(error) =
+                        cleanup_expired_attachments(&cleanup_pool, cleanup_attachment_dir.as_ref())
+                            .await
+                    {
+                        tracing::error!(%error, "attachment maintenance failed");
+                    }
                     cleanup_metrics
                         .maintenance_rows_total
                         .fetch_add(report.total(), Ordering::Relaxed);
@@ -269,7 +281,7 @@ async fn main() -> anyhow::Result<()> {
 }
 
 fn router(state: AppState, ip_rate_limit_per_minute: u64) -> Router {
-    Router::new()
+    let normal_routes = Router::new()
         .route("/", get(|| async { Html(include_str!("account.html")) }))
         .route("/healthz", get(|| async { StatusCode::NO_CONTENT }))
         .route("/metrics", get(metrics))
@@ -331,7 +343,26 @@ fn router(state: AppState, ip_rate_limit_per_minute: u64) -> Router {
             get(list_membership_removal_requests),
         )
         .route("/v1/realtime", get(realtime))
-        .layer(RequestBodyLimitLayer::new(384 * 1024))
+        .layer(RequestBodyLimitLayer::new(384 * 1024));
+    let attachment_metadata_routes = Router::new()
+        .route(
+            "/v1/conversations/{id}/attachments",
+            post(create_attachment),
+        )
+        .route("/v1/attachments/{id}", get(get_attachment_manifest))
+        .route("/v1/attachments/{id}/complete", post(complete_attachment))
+        .route("/v1/attachments/{id}/reference", post(reference_attachment))
+        .layer(RequestBodyLimitLayer::new(64 * 1024));
+    let attachment_chunk_routes = Router::new()
+        .route(
+            "/v1/attachments/{id}/chunks/{index}",
+            put(upload_attachment_chunk).get(download_attachment_chunk),
+        )
+        .layer(RequestBodyLimitLayer::new(MAX_ATTACHMENT_CHUNK_BYTES));
+    Router::new()
+        .merge(normal_routes)
+        .merge(attachment_metadata_routes)
+        .merge(attachment_chunk_routes)
         .layer(PropagateRequestIdLayer::x_request_id())
         .layer(TraceLayer::new_for_http())
         .layer(SetRequestIdLayer::new(
@@ -479,6 +510,45 @@ fn hex_digest(value: &[u8]) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+fn attachment_manifest_hash(chunk_hashes: &[String]) -> AppResult<String> {
+    let mut manifest = Sha256::new();
+    for value in chunk_hashes {
+        if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(AppError::Invalid(
+                "chunk hash must be lowercase SHA-256 hex".into(),
+            ));
+        }
+        let normalized = value.to_ascii_lowercase();
+        if &normalized != value {
+            return Err(AppError::Invalid(
+                "chunk hash must be lowercase SHA-256 hex".into(),
+            ));
+        }
+        for pair in normalized.as_bytes().chunks_exact(2) {
+            let text = std::str::from_utf8(pair)
+                .map_err(|_| AppError::Invalid("invalid chunk hash".into()))?;
+            let byte = u8::from_str_radix(text, 16)
+                .map_err(|_| AppError::Invalid("invalid chunk hash".into()))?;
+            manifest.update([byte]);
+        }
+    }
+    Ok(manifest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
+fn attachment_directory(root: &FilePath, attachment_id: &str) -> PathBuf {
+    root.join(&attachment_id[..2])
+        .join(&attachment_id[2..4])
+        .join(attachment_id)
+}
+
+fn attachment_chunk_path(root: &FilePath, attachment_id: &str, index: u32) -> PathBuf {
+    attachment_directory(root, attachment_id).join(format!("chunk-{index:06}"))
 }
 
 fn audit_subject(value: &str) -> String {
@@ -1768,6 +1838,29 @@ async fn run_maintenance(
     })
 }
 
+async fn cleanup_expired_attachments(pool: &SqlitePool, root: &FilePath) -> anyhow::Result<u64> {
+    let expired: Vec<String> = sqlx::query_scalar("SELECT id FROM attachments WHERE expires_at<=?")
+        .bind(now())
+        .fetch_all(pool)
+        .await?;
+    let mut removed = 0_u64;
+    for attachment_id in expired {
+        let directory = attachment_directory(root, &attachment_id);
+        match tokio::fs::remove_dir_all(&directory).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        removed += sqlx::query("DELETE FROM attachments WHERE id=? AND expires_at<=?")
+            .bind(&attachment_id)
+            .bind(now())
+            .execute(pool)
+            .await?
+            .rows_affected();
+    }
+    Ok(removed)
+}
+
 async fn metrics(State(state): State<AppState>) -> AppResult<Response> {
     let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events")
         .fetch_one(&state.pool)
@@ -1798,6 +1891,17 @@ async fn metrics(State(state): State<AppState>) -> AppResult<Response> {
             .map_err(internal)?;
     let pending_lifecycle_jobs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM device_lifecycle_jobs WHERE state IN ('pending','in_progress','welcome_pending','failed')")
         .fetch_one(&state.pool).await.map_err(internal)?;
+    let attachment_objects: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM attachments WHERE state='complete'")
+            .fetch_one(&state.pool)
+            .await
+            .map_err(internal)?;
+    let attachment_bytes: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(ciphertext_size),0) FROM attachments WHERE state='complete'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .map_err(internal)?;
     let database_bytes: i64 = sqlx::query_scalar::<_, i64>("PRAGMA page_count")
         .fetch_one(&state.pool)
         .await
@@ -1834,6 +1938,8 @@ async fn metrics(State(state): State<AppState>) -> AppResult<Response> {
             "dodomls_offline_devices {}\n",
             "dodomls_delivery_blocked_devices {}\n",
             "dodomls_pending_device_lifecycle_jobs {}\n",
+            "dodomls_attachment_objects {}\n",
+            "dodomls_attachment_ciphertext_bytes {}\n",
             "dodomls_database_bytes {}\n",
             "dodomls_database_pool_connections {}\n",
             "dodomls_database_pool_idle_connections {}\n"
@@ -1857,6 +1963,8 @@ async fn metrics(State(state): State<AppState>) -> AppResult<Response> {
         offline_devices,
         delivery_blocked_devices,
         pending_lifecycle_jobs,
+        attachment_objects,
+        attachment_bytes,
         database_bytes,
         state.pool.size(),
         state.pool.num_idle(),
@@ -2701,6 +2809,333 @@ async fn submit_message(
     }))
 }
 
+async fn create_attachment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(conversation_id): Path<String>,
+    Json(req): Json<CreateAttachmentRequest>,
+) -> AppResult<Json<CreateAttachmentResponse>> {
+    let auth = authenticate(&state, &headers).await?;
+    ensure_delivery_allowed(&state, &auth.device_id).await?;
+    Uuid::parse_str(&conversation_id)
+        .map_err(|_| AppError::Invalid("conversation id must be UUID".into()))?;
+    if req.plaintext_size == 0 || req.plaintext_size > MAX_ATTACHMENT_BYTES {
+        return Err(AppError::Invalid(
+            "attachment size must be between 1 byte and 500 MiB".into(),
+        ));
+    }
+    let expected_chunks = req
+        .plaintext_size
+        .div_ceil(ATTACHMENT_CHUNK_PLAINTEXT_BYTES as u64);
+    let expected_ciphertext = req
+        .plaintext_size
+        .checked_add(expected_chunks * ATTACHMENT_TAG_BYTES as u64)
+        .ok_or_else(|| AppError::Invalid("attachment size overflow".into()))?;
+    if u64::from(req.chunk_count) != expected_chunks || req.ciphertext_size != expected_ciphertext {
+        return Err(AppError::Invalid(
+            "chunk_count or ciphertext_size does not match the attachment size".into(),
+        ));
+    }
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(internal)?;
+    let member: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM conversation_device_intervals WHERE conversation_id=? AND device_id=? AND left_seq IS NULL")
+        .bind(&conversation_id).bind(&auth.device_id).fetch_one(&mut *tx).await.map_err(internal)?;
+    if member != 1 {
+        return Err(AppError::Forbidden);
+    }
+    let account_bytes: i64 = sqlx::query_scalar("SELECT COALESCE(SUM(a.plaintext_size),0) FROM attachments a JOIN devices d ON d.id=a.creator_device_id WHERE d.account_id=? AND a.expires_at>?")
+        .bind(&auth.account_id).bind(now()).fetch_one(&mut *tx).await.map_err(internal)?;
+    if account_bytes.saturating_add(req.plaintext_size as i64) > 2 * 1024 * 1024 * 1024_i64 {
+        return Err(AppError::Conflict(
+            "account attachment quota exceeded".into(),
+        ));
+    }
+    let attachment_id = Uuid::new_v4().to_string();
+    let expires_at = now() + 86_400;
+    sqlx::query("INSERT INTO attachments(id,conversation_id,creator_device_id,plaintext_size,ciphertext_size,chunk_count,state,created_at,expires_at) VALUES (?,?,?,?,?,?,'uploading',?,?)")
+        .bind(&attachment_id).bind(&conversation_id).bind(&auth.device_id)
+        .bind(req.plaintext_size as i64).bind(req.ciphertext_size as i64)
+        .bind(i64::from(req.chunk_count)).bind(now()).bind(expires_at)
+        .execute(&mut *tx).await.map_err(internal)?;
+    tx.commit().await.map_err(internal)?;
+    audit(
+        "attachment.created",
+        Some(&auth.device_id),
+        Some(&attachment_id),
+        "success",
+    );
+    Ok(Json(CreateAttachmentResponse {
+        attachment_id,
+        chunk_size: ATTACHMENT_CHUNK_PLAINTEXT_BYTES,
+        expires_at,
+    }))
+}
+
+async fn upload_attachment_chunk(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((attachment_id, index)): Path<(String, u32)>,
+    body: Bytes,
+) -> AppResult<StatusCode> {
+    let auth = authenticate(&state, &headers).await?;
+    ensure_delivery_allowed(&state, &auth.device_id).await?;
+    Uuid::parse_str(&attachment_id)
+        .map_err(|_| AppError::Invalid("attachment id must be UUID".into()))?;
+    if body.len() <= ATTACHMENT_TAG_BYTES || body.len() > MAX_ATTACHMENT_CHUNK_BYTES {
+        return Err(AppError::Invalid("attachment chunk size is invalid".into()));
+    }
+    let supplied_hash = headers
+        .get("x-chunk-sha256")
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| AppError::Invalid("x-chunk-sha256 is required".into()))?;
+    let actual_hash = hex_digest(&body);
+    if supplied_hash != actual_hash {
+        return Err(AppError::Invalid(
+            "attachment chunk SHA-256 mismatch".into(),
+        ));
+    }
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(internal)?;
+    let row = sqlx::query("SELECT creator_device_id,state,chunk_count FROM attachments WHERE id=?")
+        .bind(&attachment_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(internal)?
+        .ok_or(AppError::NotFound)?;
+    if row.get::<String, _>("creator_device_id") != auth.device_id {
+        return Err(AppError::Forbidden);
+    }
+    if i64::from(index) >= row.get::<i64, _>("chunk_count") {
+        return Err(AppError::Invalid(
+            "attachment chunk index is out of range".into(),
+        ));
+    }
+    if let Some(existing) = sqlx::query("SELECT sha256,ciphertext_size FROM attachment_chunks WHERE attachment_id=? AND chunk_index=?")
+        .bind(&attachment_id).bind(i64::from(index)).fetch_optional(&mut *tx).await.map_err(internal)? {
+        if existing.get::<String, _>("sha256") != actual_hash
+            || existing.get::<i64, _>("ciphertext_size") != body.len() as i64
+        {
+            return Err(AppError::Conflict("chunk index was already uploaded with different content".into()));
+        }
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    if row.get::<String, _>("state") != "uploading" {
+        return Err(AppError::Conflict(
+            "attachment upload is already complete".into(),
+        ));
+    }
+    let directory = attachment_directory(&state.attachment_dir, &attachment_id);
+    tokio::fs::create_dir_all(&directory)
+        .await
+        .map_err(internal)?;
+    let target = attachment_chunk_path(&state.attachment_dir, &attachment_id, index);
+    let temporary = directory.join(format!(".chunk-{index:06}-{}", Uuid::new_v4()));
+    if let Err(error) = tokio::fs::write(&temporary, &body).await {
+        return Err(internal(error));
+    }
+    if let Err(error) = tokio::fs::rename(&temporary, &target).await {
+        let _ = tokio::fs::remove_file(&temporary).await;
+        return Err(internal(error));
+    }
+    if let Err(error) = sqlx::query("INSERT INTO attachment_chunks(attachment_id,chunk_index,ciphertext_size,sha256,created_at) VALUES (?,?,?,?,?)")
+        .bind(&attachment_id).bind(i64::from(index)).bind(body.len() as i64)
+        .bind(&actual_hash).bind(now()).execute(&mut *tx).await {
+        let _ = tokio::fs::remove_file(&target).await;
+        return Err(internal(error));
+    }
+    tx.commit().await.map_err(internal)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn complete_attachment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(attachment_id): Path<String>,
+    Json(req): Json<CompleteAttachmentRequest>,
+) -> AppResult<Json<AttachmentManifest>> {
+    let auth = authenticate(&state, &headers).await?;
+    Uuid::parse_str(&attachment_id)
+        .map_err(|_| AppError::Invalid("attachment id must be UUID".into()))?;
+    let computed_manifest = attachment_manifest_hash(&req.chunk_hashes)?;
+    if computed_manifest != req.manifest_hash {
+        return Err(AppError::Invalid(
+            "attachment manifest hash mismatch".into(),
+        ));
+    }
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(internal)?;
+    let row = sqlx::query("SELECT conversation_id,creator_device_id,plaintext_size,ciphertext_size,chunk_count,state,manifest_hash,expires_at FROM attachments WHERE id=?")
+        .bind(&attachment_id).fetch_optional(&mut *tx).await.map_err(internal)?
+        .ok_or(AppError::NotFound)?;
+    if row.get::<String, _>("creator_device_id") != auth.device_id {
+        return Err(AppError::Forbidden);
+    }
+    let chunk_count = row.get::<i64, _>("chunk_count") as usize;
+    if req.chunk_hashes.len() != chunk_count {
+        return Err(AppError::Invalid(
+            "attachment manifest chunk count mismatch".into(),
+        ));
+    }
+    let chunks = sqlx::query("SELECT chunk_index,ciphertext_size,sha256 FROM attachment_chunks WHERE attachment_id=? ORDER BY chunk_index")
+        .bind(&attachment_id).fetch_all(&mut *tx).await.map_err(internal)?;
+    let stored_hashes: Vec<String> = chunks.iter().map(|chunk| chunk.get("sha256")).collect();
+    let stored_bytes: i64 = chunks
+        .iter()
+        .map(|chunk| chunk.get::<i64, _>("ciphertext_size"))
+        .sum();
+    if stored_hashes != req.chunk_hashes
+        || stored_bytes != row.get::<i64, _>("ciphertext_size")
+        || chunks
+            .iter()
+            .enumerate()
+            .any(|(position, chunk)| chunk.get::<i64, _>("chunk_index") != position as i64)
+    {
+        return Err(AppError::Conflict(
+            "uploaded chunks do not match the manifest".into(),
+        ));
+    }
+    let state_value: String = row.get("state");
+    let existing_manifest: Option<String> = row.get("manifest_hash");
+    if state_value == "complete" && existing_manifest.as_deref() != Some(&req.manifest_hash) {
+        return Err(AppError::Conflict(
+            "attachment was already completed with another manifest".into(),
+        ));
+    }
+    sqlx::query("UPDATE attachments SET state='complete',manifest_hash=?,completed_at=COALESCE(completed_at,?) WHERE id=?")
+        .bind(&req.manifest_hash).bind(now()).bind(&attachment_id)
+        .execute(&mut *tx).await.map_err(internal)?;
+    tx.commit().await.map_err(internal)?;
+    audit(
+        "attachment.completed",
+        Some(&auth.device_id),
+        Some(&attachment_id),
+        "success",
+    );
+    Ok(Json(AttachmentManifest {
+        attachment_id,
+        conversation_id: row.get("conversation_id"),
+        plaintext_size: row.get::<i64, _>("plaintext_size") as u64,
+        ciphertext_size: row.get::<i64, _>("ciphertext_size") as u64,
+        chunk_size: ATTACHMENT_CHUNK_PLAINTEXT_BYTES,
+        chunk_hashes: req.chunk_hashes,
+        manifest_hash: req.manifest_hash,
+        expires_at: row.get("expires_at"),
+    }))
+}
+
+async fn reference_attachment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(attachment_id): Path<String>,
+) -> AppResult<StatusCode> {
+    let auth = authenticate(&state, &headers).await?;
+    Uuid::parse_str(&attachment_id)
+        .map_err(|_| AppError::Invalid("attachment id must be UUID".into()))?;
+    let updated = sqlx::query("UPDATE attachments SET referenced_at=COALESCE(referenced_at,?),expires_at=MAX(expires_at,?) WHERE id=? AND creator_device_id=? AND state='complete'")
+        .bind(now()).bind(now() + 30 * 86_400).bind(&attachment_id).bind(&auth.device_id)
+        .execute(&state.pool).await.map_err(internal)?;
+    if updated.rows_affected() != 1 {
+        return Err(AppError::NotFound);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn attachment_for_member(
+    state: &AppState,
+    auth: &AuthenticatedDevice,
+    attachment_id: &str,
+) -> AppResult<sqlx::sqlite::SqliteRow> {
+    ensure_delivery_allowed(state, &auth.device_id).await?;
+    sqlx::query("SELECT a.id,a.conversation_id,a.plaintext_size,a.ciphertext_size,a.chunk_count,a.manifest_hash,a.expires_at FROM attachments a JOIN conversation_device_intervals i ON i.conversation_id=a.conversation_id AND i.device_id=? AND i.left_seq IS NULL WHERE a.id=? AND a.state='complete' AND a.expires_at>?")
+        .bind(&auth.device_id).bind(attachment_id).bind(now())
+        .fetch_optional(&state.pool).await.map_err(internal)?.ok_or(AppError::NotFound)
+}
+
+async fn get_attachment_manifest(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(attachment_id): Path<String>,
+) -> AppResult<Json<AttachmentManifest>> {
+    let auth = authenticate(&state, &headers).await?;
+    Uuid::parse_str(&attachment_id)
+        .map_err(|_| AppError::Invalid("attachment id must be UUID".into()))?;
+    let row = attachment_for_member(&state, &auth, &attachment_id).await?;
+    let hashes: Vec<String> = sqlx::query_scalar(
+        "SELECT sha256 FROM attachment_chunks WHERE attachment_id=? ORDER BY chunk_index",
+    )
+    .bind(&attachment_id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(internal)?;
+    Ok(Json(AttachmentManifest {
+        attachment_id,
+        conversation_id: row.get("conversation_id"),
+        plaintext_size: row.get::<i64, _>("plaintext_size") as u64,
+        ciphertext_size: row.get::<i64, _>("ciphertext_size") as u64,
+        chunk_size: ATTACHMENT_CHUNK_PLAINTEXT_BYTES,
+        chunk_hashes: hashes,
+        manifest_hash: row.get("manifest_hash"),
+        expires_at: row.get("expires_at"),
+    }))
+}
+
+async fn download_attachment_chunk(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((attachment_id, index)): Path<(String, u32)>,
+) -> AppResult<Response> {
+    let auth = authenticate(&state, &headers).await?;
+    Uuid::parse_str(&attachment_id)
+        .map_err(|_| AppError::Invalid("attachment id must be UUID".into()))?;
+    let row = attachment_for_member(&state, &auth, &attachment_id).await?;
+    if i64::from(index) >= row.get::<i64, _>("chunk_count") {
+        return Err(AppError::NotFound);
+    }
+    let expected_hash: String = sqlx::query_scalar(
+        "SELECT sha256 FROM attachment_chunks WHERE attachment_id=? AND chunk_index=?",
+    )
+    .bind(&attachment_id)
+    .bind(i64::from(index))
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(internal)?
+    .ok_or(AppError::NotFound)?;
+    let bytes = tokio::fs::read(attachment_chunk_path(
+        &state.attachment_dir,
+        &attachment_id,
+        index,
+    ))
+    .await
+    .map_err(internal)?;
+    if hex_digest(&bytes) != expected_hash {
+        tracing::error!(attachment = %audit_subject(&attachment_id), index, "stored attachment chunk failed integrity check");
+        return Err(AppError::Internal(anyhow::anyhow!(
+            "stored attachment chunk is corrupt"
+        )));
+    }
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/octet-stream"),
+            (header::CONTENT_LENGTH, &bytes.len().to_string()),
+            (
+                header::HeaderName::from_static("x-chunk-sha256"),
+                expected_hash.as_str(),
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
 async fn list_welcomes(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2909,6 +3344,10 @@ mod tests {
             account_rate_limit_per_minute: 10_000,
             trusted_proxy_ips: Arc::default(),
             totp_encryption_key: Arc::new([42_u8; 32]),
+            attachment_dir: Arc::new(PathBuf::from(format!(
+                "/tmp/dodomls-test-media-{}",
+                Uuid::new_v4()
+            ))),
         }
     }
 
@@ -4719,5 +5158,118 @@ mod tests {
             .unwrap();
         assert_eq!(commits, 1);
         assert_ne!(alice.account_id, bob.account_id);
+    }
+
+    #[tokio::test]
+    async fn encrypted_attachment_chunks_are_idempotent_authorized_and_cleaned_up() {
+        let state = test_state().await;
+        let alice = register(&state, "Alice").await;
+        let outsider = register(&state, "Outsider").await;
+        let Json(conversation) = create_conversation(
+            State(state.clone()),
+            alice.headers.clone(),
+            Json(CreateConversationRequest {
+                kind: ConversationKind::Group,
+                target_username: None,
+                name: Some("Files".into()),
+            }),
+        )
+        .await
+        .unwrap();
+        let ciphertext = Bytes::from(vec![7_u8; 1024 + ATTACHMENT_TAG_BYTES]);
+        let ciphertext_hash = hex_digest(&ciphertext);
+        let Json(created) = create_attachment(
+            State(state.clone()),
+            alice.headers.clone(),
+            Path(conversation.id.clone()),
+            Json(CreateAttachmentRequest {
+                plaintext_size: 1024,
+                ciphertext_size: ciphertext.len() as u64,
+                chunk_count: 1,
+            }),
+        )
+        .await
+        .unwrap();
+        let mut upload_headers = alice.headers.clone();
+        upload_headers.insert("x-chunk-sha256", ciphertext_hash.parse().unwrap());
+        upload_attachment_chunk(
+            State(state.clone()),
+            upload_headers.clone(),
+            Path((created.attachment_id.clone(), 0)),
+            ciphertext.clone(),
+        )
+        .await
+        .unwrap();
+        upload_attachment_chunk(
+            State(state.clone()),
+            upload_headers.clone(),
+            Path((created.attachment_id.clone(), 0)),
+            ciphertext.clone(),
+        )
+        .await
+        .unwrap();
+        let manifest_hash =
+            attachment_manifest_hash(std::slice::from_ref(&ciphertext_hash)).unwrap();
+        let Json(manifest) = complete_attachment(
+            State(state.clone()),
+            alice.headers.clone(),
+            Path(created.attachment_id.clone()),
+            Json(CompleteAttachmentRequest {
+                chunk_hashes: vec![ciphertext_hash.clone()],
+                manifest_hash: manifest_hash.clone(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(manifest.manifest_hash, manifest_hash);
+        upload_attachment_chunk(
+            State(state.clone()),
+            upload_headers,
+            Path((created.attachment_id.clone(), 0)),
+            ciphertext.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            get_attachment_manifest(
+                State(state.clone()),
+                outsider.headers,
+                Path(created.attachment_id.clone())
+            )
+            .await,
+            Err(AppError::NotFound)
+        ));
+        let response = download_attachment_chunk(
+            State(state.clone()),
+            alice.headers.clone(),
+            Path((created.attachment_id.clone(), 0)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            to_bytes(response.into_body(), MAX_ATTACHMENT_CHUNK_BYTES)
+                .await
+                .unwrap(),
+            ciphertext
+        );
+        reference_attachment(
+            State(state.clone()),
+            alice.headers,
+            Path(created.attachment_id.clone()),
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE attachments SET expires_at=0 WHERE id=?")
+            .bind(&created.attachment_id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            cleanup_expired_attachments(&state.pool, &state.attachment_dir)
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(!attachment_directory(&state.attachment_dir, &created.attachment_id).exists());
     }
 }

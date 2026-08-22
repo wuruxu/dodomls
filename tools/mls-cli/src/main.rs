@@ -3,7 +3,7 @@ use argon2::Argon2;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chacha20poly1305::{
     XChaCha20Poly1305, XNonce,
-    aead::{Aead, KeyInit},
+    aead::{Aead, KeyInit, Payload},
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use ed25519_dalek::{Signer as _, SigningKey};
@@ -17,11 +17,11 @@ use rand::{RngCore as _, rngs::OsRng};
 use reqwest::{Client, Method};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::Sha256;
+use sha2::{Digest as _, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::Write as _,
+    io::{Read as _, Write as _},
     path::{Path, PathBuf},
 };
 use tls_codec::{Deserialize as _, Serialize as _};
@@ -32,11 +32,15 @@ use tokio_tungstenite::{
     tungstenite::{Message as WsMessage, client::IntoClientRequest as _},
 };
 use uuid::Uuid;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 const STATE_MAGIC: &[u8; 10] = b"DMLSCLI001";
 const STATE_VERSION: u32 = 2;
 const MAX_HISTORY_PER_CONVERSATION: usize = 10_000;
+const ATTACHMENT_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+const ATTACHMENT_TAG_BYTES: usize = 16;
+const MAX_ATTACHMENT_BYTES: u64 = 500 * 1024 * 1024;
+const APP_ENVELOPE_PREFIX: &[u8] = b"DODOMLS-APP-1\0";
 const KEY_PACKAGE_LOW_WATERMARK: i64 = 5;
 const KEY_PACKAGE_TARGET: i64 = 10;
 const SUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
@@ -162,6 +166,24 @@ enum Command {
         conversation: String,
         #[arg(long)]
         text: String,
+    },
+    /// Encrypt, upload and send one file reference through MLS.
+    SendFile {
+        #[arg(long)]
+        conversation: String,
+        #[arg(long)]
+        path: PathBuf,
+        #[arg(long, default_value = "application/octet-stream")]
+        mime: String,
+    },
+    /// Download and decrypt an attachment referenced in local message history.
+    ReceiveFile {
+        #[arg(long)]
+        attachment: String,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        replace: bool,
     },
     /// Receive Welcomes, commits and application messages, then advance the durable cursor.
     Sync,
@@ -335,6 +357,27 @@ struct PendingMessage {
     blob: String,
     #[serde(default)]
     text: String,
+    #[serde(default)]
+    attachment: Option<LocalAttachment>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct LocalAttachment {
+    attachment_id: String,
+    filename: String,
+    mime: String,
+    plaintext_size: u64,
+    file_key: String,
+    nonce_base: String,
+    chunk_hashes: Vec<String>,
+    manifest_hash: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ApplicationEnvelope {
+    version: u8,
+    kind: String,
+    attachment: LocalAttachment,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -353,6 +396,8 @@ struct LocalMessage {
     text: String,
     created_at: i64,
     delivery_state: String,
+    #[serde(default)]
+    attachment: Option<LocalAttachment>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -789,6 +834,110 @@ fn field(value: &Value, name: &str) -> anyhow::Result<String> {
         .with_context(|| format!("server response is missing {name}"))
 }
 
+fn sha256_hex(value: &[u8]) -> String {
+    Sha256::digest(value)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn attachment_manifest_hash(chunk_hashes: &[String]) -> anyhow::Result<String> {
+    let mut digest = Sha256::new();
+    for value in chunk_hashes {
+        ensure!(
+            value.len() == 64
+                && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && value.to_ascii_lowercase() == *value,
+            "invalid attachment chunk hash"
+        );
+        for pair in value.as_bytes().chunks_exact(2) {
+            digest.update([u8::from_str_radix(std::str::from_utf8(pair)?, 16)?]);
+        }
+    }
+    Ok(digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
+fn attachment_nonce(nonce_base: &[u8; 16], index: u64) -> [u8; 24] {
+    let mut nonce = [0_u8; 24];
+    nonce[..16].copy_from_slice(nonce_base);
+    nonce[16..].copy_from_slice(&index.to_be_bytes());
+    nonce
+}
+
+fn attachment_aad(attachment_id: &str, index: u64) -> Vec<u8> {
+    let mut aad = b"DodoMLS attachment v1\0".to_vec();
+    aad.extend_from_slice(attachment_id.as_bytes());
+    aad.extend_from_slice(&index.to_be_bytes());
+    aad
+}
+
+fn encode_attachment_message(attachment: &LocalAttachment) -> anyhow::Result<Vec<u8>> {
+    let mut message = APP_ENVELOPE_PREFIX.to_vec();
+    message.extend_from_slice(&serde_json::to_vec(&ApplicationEnvelope {
+        version: 1,
+        kind: "attachment".into(),
+        attachment: attachment.clone(),
+    })?);
+    Ok(message)
+}
+
+fn decode_attachment_message(message: &[u8]) -> anyhow::Result<Option<LocalAttachment>> {
+    let Some(encoded) = message.strip_prefix(APP_ENVELOPE_PREFIX) else {
+        return Ok(None);
+    };
+    let envelope: ApplicationEnvelope = serde_json::from_slice(encoded)?;
+    ensure!(
+        envelope.version == 1 && envelope.kind == "attachment",
+        "unsupported application message envelope"
+    );
+    validate_attachment_metadata(&envelope.attachment)?;
+    Ok(Some(envelope.attachment))
+}
+
+fn validate_attachment_metadata(attachment: &LocalAttachment) -> anyhow::Result<()> {
+    Uuid::parse_str(&attachment.attachment_id).context("invalid attachment id")?;
+    ensure!(
+        !attachment.filename.is_empty()
+            && attachment.filename.len() <= 255
+            && !attachment.filename.chars().any(char::is_control),
+        "invalid attachment filename"
+    );
+    ensure!(
+        !attachment.mime.is_empty()
+            && attachment.mime.len() <= 127
+            && attachment.mime.bytes().all(|byte| byte.is_ascii_graphic()),
+        "invalid attachment MIME type"
+    );
+    ensure!(
+        attachment.plaintext_size > 0 && attachment.plaintext_size <= MAX_ATTACHMENT_BYTES,
+        "invalid attachment size"
+    );
+    ensure!(
+        STANDARD.decode(&attachment.file_key)?.len() == 32,
+        "invalid attachment key"
+    );
+    ensure!(
+        STANDARD.decode(&attachment.nonce_base)?.len() == 16,
+        "invalid attachment nonce base"
+    );
+    let expected_chunks = attachment
+        .plaintext_size
+        .div_ceil(ATTACHMENT_CHUNK_BYTES as u64) as usize;
+    ensure!(
+        attachment.chunk_hashes.len() == expected_chunks,
+        "invalid attachment chunk count"
+    );
+    ensure!(
+        attachment_manifest_hash(&attachment.chunk_hashes)? == attachment.manifest_hash,
+        "invalid attachment manifest hash"
+    );
+    Ok(())
+}
+
 fn auth_key(state: &ClientState) -> anyhow::Result<SigningKey> {
     let bytes: [u8; 32] = STANDARD
         .decode(&state.auth_signing_key)?
@@ -1122,6 +1271,7 @@ async fn flush_messages(http: &Client, local: &mut LocalClient) -> anyhow::Resul
         let conversation_id = pending.conversation_id.clone();
         let client_message_id = pending.client_message_id.clone();
         let pending_text = pending.text.clone();
+        let pending_attachment = pending.attachment.clone();
         let accepted = request(
             http,
             Method::POST,
@@ -1171,6 +1321,7 @@ async fn flush_messages(http: &Client, local: &mut LocalClient) -> anyhow::Resul
                     text: pending_text,
                     created_at: chrono::Utc::now().timestamp(),
                     delivery_state: "sent".into(),
+                    attachment: pending_attachment,
                 },
             );
         }
@@ -1293,11 +1444,22 @@ fn format_history_message(
     } else {
         String::new()
     };
+    let content = if let Some(attachment) = &message.attachment {
+        format!(
+            "[file] {} ({} bytes, {}, id={})",
+            attachment.filename,
+            attachment.plaintext_size,
+            attachment.mime,
+            attachment.attachment_id
+        )
+    } else {
+        message.text.clone()
+    };
     format!(
         "[{}] [{timestamp}] {}: {}{delivery}",
         conversation_label(state, conversation_id),
         sender_label(state, message),
-        message.text
+        content
     )
 }
 
@@ -1358,7 +1520,13 @@ async fn sync_events(
             group.process_message(&local.provider, incoming.try_into_protocol_message()?)?;
         match processed.into_content() {
             ProcessedMessageContent::ApplicationMessage(message) => {
-                let text = String::from_utf8(message.into_bytes())?;
+                let bytes = message.into_bytes();
+                let attachment = decode_attachment_message(&bytes)?;
+                let text = if attachment.is_some() {
+                    String::new()
+                } else {
+                    String::from_utf8(bytes)?
+                };
                 let history_message = LocalMessage {
                     id: event_id.clone(),
                     event_id: Some(event_id.clone()),
@@ -1372,6 +1540,7 @@ async fn sync_events(
                         .as_i64()
                         .unwrap_or_else(|| chrono::Utc::now().timestamp()),
                     delivery_state: "received".into(),
+                    attachment,
                 };
                 messages.push(format_history_message(
                     &local.state,
@@ -1458,6 +1627,28 @@ async fn queue_message(
     text: &str,
 ) -> anyhow::Result<()> {
     ensure!(!text.is_empty(), "message cannot be empty");
+    queue_application_message(
+        local,
+        path,
+        password,
+        conversation_id,
+        text.as_bytes(),
+        text,
+        None,
+    )
+    .await
+}
+
+async fn queue_application_message(
+    local: &mut LocalClient,
+    path: &Path,
+    password: &str,
+    conversation_id: &str,
+    plaintext: &[u8],
+    display_text: &str,
+    attachment: Option<LocalAttachment>,
+) -> anyhow::Result<()> {
+    ensure!(!plaintext.is_empty(), "message cannot be empty");
     let mut group = load_group(local, conversation_id)?;
     ensure!(
         !local
@@ -1468,8 +1659,7 @@ async fn queue_message(
         "conversation has an unconfirmed pending Commit; run retry first"
     );
     let epoch = group.epoch().as_u64();
-    let message =
-        group.create_message(&local.provider, &local.state.mls_signer, text.as_bytes())?;
+    let message = group.create_message(&local.provider, &local.state.mls_signer, plaintext)?;
     let client_message_id = Uuid::new_v4().to_string();
     local.state.pending_messages.push(PendingMessage {
         conversation_id: conversation_id.into(),
@@ -1477,7 +1667,8 @@ async fn queue_message(
         client_message_id: client_message_id.clone(),
         epoch,
         blob: STANDARD.encode(message.tls_serialize_detached()?),
-        text: text.into(),
+        text: display_text.into(),
+        attachment: attachment.clone(),
     });
     let account_id = local.state.account_id.clone();
     let device_id = local.state.device_id.clone();
@@ -1493,12 +1684,317 @@ async fn queue_message(
             sender_device_id: device_id,
             sender_device_name: Some(device_name),
             sent_by_me: true,
-            text: text.into(),
+            text: display_text.into(),
             created_at: chrono::Utc::now().timestamp(),
             delivery_state: "pending".into(),
+            attachment,
         },
     );
     save(path, password, local)
+}
+
+async fn response_bytes(response: reqwest::Response) -> anyhow::Result<Vec<u8>> {
+    let status = response.status();
+    let bytes = response.bytes().await?;
+    if !status.is_success() {
+        return Err(HttpStatusError {
+            status,
+            body: String::from_utf8_lossy(&bytes).into_owned(),
+        }
+        .into());
+    }
+    Ok(bytes.to_vec())
+}
+
+async fn send_attachment(
+    http: &Client,
+    local: &mut LocalClient,
+    state_path: &Path,
+    password: &str,
+    conversation_id: &str,
+    input_path: &Path,
+    mime: &str,
+) -> anyhow::Result<String> {
+    let metadata = fs::metadata(input_path)
+        .with_context(|| format!("inspect attachment {}", input_path.display()))?;
+    ensure!(metadata.is_file(), "attachment path is not a regular file");
+    let plaintext_size = metadata.len();
+    ensure!(
+        plaintext_size > 0 && plaintext_size <= MAX_ATTACHMENT_BYTES,
+        "attachment size must be between 1 byte and 500 MiB"
+    );
+    ensure!(
+        !mime.is_empty() && mime.len() <= 127 && mime.bytes().all(|byte| byte.is_ascii_graphic()),
+        "invalid MIME type"
+    );
+    let filename = input_path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .context("attachment path has no filename")?;
+    ensure!(
+        !filename.is_empty() && filename.len() <= 255 && !filename.chars().any(char::is_control),
+        "attachment filename is too long"
+    );
+    let chunk_count = plaintext_size.div_ceil(ATTACHMENT_CHUNK_BYTES as u64);
+    let ciphertext_size = plaintext_size + chunk_count * ATTACHMENT_TAG_BYTES as u64;
+    let created = request(
+        http,
+        Method::POST,
+        format!(
+            "{}/v1/conversations/{conversation_id}/attachments",
+            local.state.server
+        ),
+        Some(&local.state.access_token),
+        Some(json!({
+            "plaintext_size": plaintext_size,
+            "ciphertext_size": ciphertext_size,
+            "chunk_count": chunk_count
+        })),
+    )
+    .await?;
+    let attachment_id = field(&created, "attachment_id")?;
+    let mut raw_key = [0_u8; 32];
+    let mut nonce_base = [0_u8; 16];
+    OsRng.fill_bytes(&mut raw_key);
+    OsRng.fill_bytes(&mut nonce_base);
+    let key = Zeroizing::new(raw_key);
+    let cipher = XChaCha20Poly1305::new((&*key).into());
+    let mut input = fs::File::open(input_path)?;
+    let mut chunk_hashes = Vec::with_capacity(chunk_count as usize);
+    for index in 0..chunk_count {
+        let mut plaintext = Vec::with_capacity(ATTACHMENT_CHUNK_BYTES);
+        std::io::Read::by_ref(&mut input)
+            .take(ATTACHMENT_CHUNK_BYTES as u64)
+            .read_to_end(&mut plaintext)?;
+        ensure!(!plaintext.is_empty(), "attachment changed while reading");
+        let nonce = attachment_nonce(&nonce_base, index);
+        let aad = attachment_aad(&attachment_id, index);
+        let ciphertext = cipher
+            .encrypt(
+                XNonce::from_slice(&nonce),
+                Payload {
+                    msg: &plaintext,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| anyhow::anyhow!("encrypt attachment chunk"))?;
+        plaintext.zeroize();
+        let hash = sha256_hex(&ciphertext);
+        let response = http
+            .put(format!(
+                "{}/v1/attachments/{attachment_id}/chunks/{index}",
+                local.state.server
+            ))
+            .bearer_auth(&local.state.access_token)
+            .header("x-chunk-sha256", &hash)
+            .body(ciphertext)
+            .send()
+            .await?;
+        response_bytes(response).await?;
+        chunk_hashes.push(hash);
+    }
+    let mut trailing = [0_u8; 1];
+    ensure!(
+        input.read(&mut trailing)? == 0,
+        "attachment changed while reading"
+    );
+    let manifest_hash = attachment_manifest_hash(&chunk_hashes)?;
+    request(
+        http,
+        Method::POST,
+        format!(
+            "{}/v1/attachments/{attachment_id}/complete",
+            local.state.server
+        ),
+        Some(&local.state.access_token),
+        Some(json!({
+            "chunk_hashes": chunk_hashes,
+            "manifest_hash": manifest_hash
+        })),
+    )
+    .await?;
+    let attachment = LocalAttachment {
+        attachment_id: attachment_id.clone(),
+        filename,
+        mime: mime.into(),
+        plaintext_size,
+        file_key: STANDARD.encode(*key),
+        nonce_base: STANDARD.encode(nonce_base),
+        chunk_hashes,
+        manifest_hash,
+    };
+    validate_attachment_metadata(&attachment)?;
+    let encrypted_message = encode_attachment_message(&attachment)?;
+    let display = format!("[file] {}", attachment.filename);
+    queue_application_message(
+        local,
+        state_path,
+        password,
+        conversation_id,
+        &encrypted_message,
+        &display,
+        Some(attachment),
+    )
+    .await?;
+    flush_messages(http, local).await?;
+    save(state_path, password, local)?;
+    request(
+        http,
+        Method::POST,
+        format!(
+            "{}/v1/attachments/{attachment_id}/reference",
+            local.state.server
+        ),
+        Some(&local.state.access_token),
+        None,
+    )
+    .await?;
+    Ok(attachment_id)
+}
+
+struct TemporaryDownload {
+    path: PathBuf,
+    committed: bool,
+}
+
+impl Drop for TemporaryDownload {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn find_attachment(state: &ClientState, attachment_id: &str) -> Option<LocalAttachment> {
+    state
+        .message_history
+        .values()
+        .flatten()
+        .filter_map(|message| message.attachment.as_ref())
+        .find(|attachment| attachment.attachment_id == attachment_id)
+        .cloned()
+}
+
+async fn receive_attachment(
+    http: &Client,
+    local: &LocalClient,
+    attachment_id: &str,
+    output: &Path,
+    replace: bool,
+) -> anyhow::Result<LocalAttachment> {
+    Uuid::parse_str(attachment_id).context("attachment must be UUID")?;
+    let attachment = find_attachment(&local.state, attachment_id).context(
+        "attachment key is not present in encrypted local message history; run sync first",
+    )?;
+    validate_attachment_metadata(&attachment)?;
+    let manifest = request(
+        http,
+        Method::GET,
+        format!("{}/v1/attachments/{attachment_id}", local.state.server),
+        Some(&local.state.access_token),
+        None,
+    )
+    .await?;
+    ensure!(
+        manifest["conversation_id"].as_str().is_some()
+            && manifest["plaintext_size"].as_u64() == Some(attachment.plaintext_size)
+            && manifest["manifest_hash"].as_str() == Some(&attachment.manifest_hash),
+        "server attachment manifest does not match the MLS metadata"
+    );
+    let server_hashes: Vec<String> = manifest["chunk_hashes"]
+        .as_array()
+        .context("server manifest is missing chunk hashes")?
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .map(str::to_owned)
+                .context("invalid server chunk hash")
+        })
+        .collect::<anyhow::Result<_>>()?;
+    ensure!(
+        server_hashes == attachment.chunk_hashes,
+        "server chunk manifest does not match the MLS metadata"
+    );
+    ensure!(
+        replace || !output.exists(),
+        "output already exists; use --replace"
+    );
+    if let Some(parent) = output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let temporary_path = output.with_extension(format!("part-{}", Uuid::new_v4()));
+    #[cfg(unix)]
+    let mut destination = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&temporary_path)?
+    };
+    #[cfg(not(unix))]
+    let mut destination = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&temporary_path)?;
+    let mut guard = TemporaryDownload {
+        path: temporary_path.clone(),
+        committed: false,
+    };
+    let raw_key: [u8; 32] = STANDARD
+        .decode(&attachment.file_key)?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("invalid attachment key"))?;
+    let nonce_base: [u8; 16] = STANDARD
+        .decode(&attachment.nonce_base)?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("invalid attachment nonce base"))?;
+    let key = Zeroizing::new(raw_key);
+    let cipher = XChaCha20Poly1305::new((&*key).into());
+    let mut written = 0_u64;
+    for (index, expected_hash) in attachment.chunk_hashes.iter().enumerate() {
+        let response = http
+            .get(format!(
+                "{}/v1/attachments/{attachment_id}/chunks/{index}",
+                local.state.server
+            ))
+            .bearer_auth(&local.state.access_token)
+            .send()
+            .await?;
+        let ciphertext = response_bytes(response).await?;
+        ensure!(
+            ciphertext.len() <= ATTACHMENT_CHUNK_BYTES + ATTACHMENT_TAG_BYTES
+                && sha256_hex(&ciphertext) == *expected_hash,
+            "downloaded attachment chunk failed integrity validation"
+        );
+        let nonce = attachment_nonce(&nonce_base, index as u64);
+        let aad = attachment_aad(attachment_id, index as u64);
+        let mut plaintext = cipher
+            .decrypt(
+                XNonce::from_slice(&nonce),
+                Payload {
+                    msg: &ciphertext,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| anyhow::anyhow!("attachment authentication failed"))?;
+        destination.write_all(&plaintext)?;
+        written += plaintext.len() as u64;
+        plaintext.zeroize();
+    }
+    ensure!(
+        written == attachment.plaintext_size,
+        "decrypted attachment size mismatch"
+    );
+    destination.sync_all()?;
+    drop(destination);
+    fs::rename(&temporary_path, output)?;
+    guard.committed = true;
+    Ok(attachment)
 }
 
 async fn fetch_members(
@@ -1840,6 +2336,9 @@ fn validate_local_state(local: &LocalClient) -> anyhow::Result<()> {
                 .contains_key(&pending.conversation_id),
             "message outbox references an unknown conversation"
         );
+        if let Some(attachment) = &pending.attachment {
+            validate_attachment_metadata(attachment)?;
+        }
     }
     for (account_id, alias) in &local.state.contact_aliases {
         Uuid::parse_str(account_id).context("invalid contact account id")?;
@@ -1880,6 +2379,9 @@ fn validate_local_state(local: &LocalClient) -> anyhow::Result<()> {
                 ),
                 "invalid history delivery state"
             );
+            if let Some(attachment) = &message.attachment {
+                validate_attachment_metadata(attachment)?;
+            }
         }
     }
     Ok(())
@@ -3065,6 +3567,48 @@ async fn main() -> anyhow::Result<()> {
             save(&args.state, password, &mut local)?;
             println!("messages_sent={sent}");
         }
+        Command::SendFile {
+            conversation,
+            path,
+            mime,
+        } => {
+            let received = do_sync(
+                &http,
+                &mut local,
+                &args.state,
+                password,
+                Some(&conversation),
+            )
+            .await?;
+            for message in received {
+                println!("{message}");
+            }
+            flush_messages(&http, &mut local).await?;
+            let attachment_id = send_attachment(
+                &http,
+                &mut local,
+                &args.state,
+                password,
+                &conversation,
+                &path,
+                &mime,
+            )
+            .await?;
+            println!("attachment_sent={attachment_id}");
+        }
+        Command::ReceiveFile {
+            attachment,
+            output,
+            replace,
+        } => {
+            let messages = do_sync(&http, &mut local, &args.state, password, None).await?;
+            for message in messages {
+                println!("{message}");
+            }
+            let metadata = receive_attachment(&http, &local, &attachment, &output, replace).await?;
+            println!("attachment_received={}", metadata.attachment_id);
+            println!("output={}", output.display());
+        }
         Command::Sync => {
             let (_, commits, sent) = flush_all(&http, &mut local).await?;
             save(&args.state, password, &mut local)?;
@@ -3170,6 +3714,7 @@ mod tests {
             epoch: 3,
             blob: "ciphertext".into(),
             text: "queued text".into(),
+            attachment: None,
         });
         save(&path, "long test password", &mut local).unwrap();
         let bytes = fs::read(&path).unwrap();
@@ -3261,6 +3806,7 @@ mod tests {
             text: "hello".into(),
             created_at: 1_700_000_000,
             delivery_state: "received".into(),
+            attachment: None,
         };
         append_history(&mut local.state, conversation_id, message.clone());
         append_history(&mut local.state, conversation_id, message);
@@ -3307,6 +3853,7 @@ mod tests {
                     text: index.to_string(),
                     created_at: index as i64,
                     delivery_state: "received".into(),
+                    attachment: None,
                 },
             );
         }
@@ -3474,5 +4021,55 @@ mod tests {
         fs::remove_file(&path).unwrap();
         fs::remove_file(rollback_guard_path(&path)).unwrap();
         fs::remove_file(corrupt).unwrap();
+    }
+
+    #[test]
+    fn attachment_envelope_and_chunk_crypto_round_trip() {
+        let attachment_id = Uuid::new_v4().to_string();
+        let key = [9_u8; 32];
+        let nonce_base = [4_u8; 16];
+        let plaintext = b"private file contents";
+        let nonce = attachment_nonce(&nonce_base, 0);
+        let aad = attachment_aad(&attachment_id, 0);
+        let ciphertext = XChaCha20Poly1305::new((&key).into())
+            .encrypt(
+                XNonce::from_slice(&nonce),
+                Payload {
+                    msg: plaintext,
+                    aad: &aad,
+                },
+            )
+            .unwrap();
+        let chunk_hash = sha256_hex(&ciphertext);
+        let attachment = LocalAttachment {
+            attachment_id,
+            filename: "notes.txt".into(),
+            mime: "text/plain".into(),
+            plaintext_size: plaintext.len() as u64,
+            file_key: STANDARD.encode(key),
+            nonce_base: STANDARD.encode(nonce_base),
+            chunk_hashes: vec![chunk_hash.clone()],
+            manifest_hash: attachment_manifest_hash(&[chunk_hash]).unwrap(),
+        };
+        let encoded = encode_attachment_message(&attachment).unwrap();
+        assert_eq!(
+            decode_attachment_message(&encoded).unwrap(),
+            Some(attachment)
+        );
+        let decrypted = XChaCha20Poly1305::new((&key).into())
+            .decrypt(
+                XNonce::from_slice(&nonce),
+                Payload {
+                    msg: &ciphertext,
+                    aad: &aad,
+                },
+            )
+            .unwrap();
+        assert_eq!(decrypted, plaintext);
+        assert!(
+            decode_attachment_message(b"ordinary text")
+                .unwrap()
+                .is_none()
+        );
     }
 }

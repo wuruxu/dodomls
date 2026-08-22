@@ -24,6 +24,8 @@ MLS wire messages and routing metadata; MLS group secrets and plaintext stay in 
 - Public Commit syntax/group/epoch checks; by-value Add/Remove proposal validation against locked
   KeyPackage references and leaf indices; Welcome routing; atomic ACL/epoch/event updates.
 - Private application-message syntax/group/epoch checks, idempotent submission.
+- End-to-end encrypted attachments up to 500 MiB with 4 MiB independently authenticated chunks,
+  idempotent upload, manifest verification, conversation-scoped download authorization and expiry.
 - Per-conversation `group_seq`, global `server_seq`, offline pull, ACK and WebSocket notification.
 - SQLite WAL/FULL synchronous mode and strict schema.
 - Per-source-IP and per-account request limits, with stricter account-creation/authentication
@@ -133,6 +135,28 @@ rotates or re-establishes its session. MLS state changes and outbound wire messa
 to disk before submission, so an interrupted operation can be retried with the original
 idempotency identifier. Do not lose either the account UUID, state file, or state password: all
 three have different recovery roles, and this Alpha has no account-recovery service.
+
+### Encrypted file attachments
+
+The CLI encrypts every file locally with a fresh 256-bit XChaCha20-Poly1305 key and independent
+nonces for 4 MiB chunks. The server receives only ciphertext, hashes, sizes and the conversation
+used for authorization. Filename, MIME type, file key and nonce base are carried inside the MLS
+application message and are also retained in the passphrase-encrypted local history.
+
+```bash
+cargo run -p dodomls-cli -- --state alice.state send-file \
+  --conversation '<conversation-id>' --path ./photo.jpg --mime image/jpeg
+
+# Run sync first if the attachment message has not yet been received. The attachment id is shown
+# in sync/watch/history output. Existing output files are not replaced unless --replace is given.
+cargo run -p dodomls-cli -- --state bob.state receive-file \
+  --attachment '<attachment-id>' --output ./photo.jpg
+```
+
+Files are limited to 500 MiB. Uploading the same chunk index with the same bytes is idempotent;
+different bytes are rejected. Completed referenced objects expire after 30 days. Incomplete or
+unreferenced uploads expire after one day. Set `ATTACHMENT_DIR` to a private, persistent filesystem
+location and include both that directory and the SQLite snapshot in the deployment backup plan.
 
 ### Username, TOTP and contacts
 
@@ -446,5 +470,6 @@ multi-replica distributed rate limiting, sustained capacity testing, MLS cross-i
 interoperability and an external security review. The CLI is usable for the implemented text-chat
 flow, but is not a polished desktop/mobile client.
 
-Attachments, history transfer, GUI clients, mobile clients, federation and calls are intentionally
-out of scope.
+History transfer, GUI clients, mobile clients, federation and calls are intentionally out of scope.
+Attachment thumbnails, media transcoding, antivirus scanning and cross-device attachment-history
+transfer are not provided; the server cannot inspect end-to-end encrypted file contents.

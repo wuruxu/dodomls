@@ -10,6 +10,11 @@ use thiserror::Error;
 
 pub const MAX_MLS_MESSAGE_BYTES: usize = 256 * 1024;
 pub const MAX_KEY_PACKAGE_BYTES: usize = 64 * 1024;
+pub const ATTACHMENT_CHUNK_PLAINTEXT_BYTES: usize = 4 * 1024 * 1024;
+pub const ATTACHMENT_TAG_BYTES: usize = 16;
+pub const MAX_ATTACHMENT_CHUNK_BYTES: usize =
+    ATTACHMENT_CHUNK_PLAINTEXT_BYTES + ATTACHMENT_TAG_BYTES;
+pub const MAX_ATTACHMENT_BYTES: u64 = 500 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum AppError {
@@ -454,6 +459,38 @@ pub struct EventsResponse {
 #[derive(Debug, Deserialize)]
 pub struct AckRequest {
     pub server_seq: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateAttachmentRequest {
+    pub plaintext_size: u64,
+    pub ciphertext_size: u64,
+    pub chunk_count: u32,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CreateAttachmentResponse {
+    pub attachment_id: String,
+    pub chunk_size: usize,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CompleteAttachmentRequest {
+    pub chunk_hashes: Vec<String>,
+    pub manifest_hash: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AttachmentManifest {
+    pub attachment_id: String,
+    pub conversation_id: String,
+    pub plaintext_size: u64,
+    pub ciphertext_size: u64,
+    pub chunk_size: usize,
+    pub chunk_hashes: Vec<String>,
+    pub manifest_hash: String,
+    pub expires_at: i64,
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]

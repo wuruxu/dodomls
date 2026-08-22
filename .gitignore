@@ -1,5 +1,6 @@
 /target/
 /fuzz/target/
+/dodomls-media/
 *.db
 *.db-shm
 *.db-wal
