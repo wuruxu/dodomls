@@ -157,6 +157,14 @@ pub struct ClaimedKeyPackage {
     pub blob: String,
 }
 
+#[derive(Debug, Serialize)]
+pub struct KeyPackageInventory {
+    pub available: i64,
+    pub usable: i64,
+    pub expiring_soon: i64,
+    pub earliest_expires_at: Option<i64>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConversationKind {
@@ -185,6 +193,28 @@ pub struct ConversationState {
     pub current_epoch: i64,
     pub next_group_seq: i64,
     pub role: String,
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct ConversationMemberView {
+    pub account_id: String,
+    pub device_id: String,
+    pub device_name: String,
+    pub device_status: String,
+    pub role: String,
+    pub leaf_index: i64,
+    pub joined_seq: i64,
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct MembershipRemovalRequestView {
+    pub id: String,
+    pub conversation_id: String,
+    pub target_account_id: String,
+    pub target_device_id: String,
+    pub target_device_name: String,
+    pub reason: String,
+    pub created_at: i64,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -252,6 +282,8 @@ pub struct EventView {
     pub epoch: i64,
     pub kind: String,
     pub sender_device_id: String,
+    pub sender_account_id: String,
+    pub sender_device_name: String,
     pub client_message_id: Option<String>,
     pub mls_blob: String,
     pub created_at: i64,

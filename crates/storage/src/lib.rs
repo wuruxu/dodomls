@@ -5,7 +5,7 @@ use sqlx::{
 };
 use std::{str::FromStr, time::Duration};
 
-// The embedded migration set is rebuilt whenever this crate changes.
+// The embedded migration set (currently through operations v4) is rebuilt with this crate.
 
 pub async fn connect(database_url: &str) -> anyhow::Result<SqlitePool> {
     let options = SqliteConnectOptions::from_str(database_url)

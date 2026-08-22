@@ -8,13 +8,16 @@ use chacha20poly1305::{
 use clap::{Parser, Subcommand, ValueEnum};
 use ed25519_dalek::{Signer as _, SigningKey};
 use futures_util::{SinkExt as _, StreamExt as _};
+use hmac::{Hmac, Mac as _};
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_rust_crypto::OpenMlsRustCrypto;
+use openmls_traits::storage::StorageProvider as _;
 use rand::{RngCore as _, rngs::OsRng};
 use reqwest::{Client, Method};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::Sha256;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -32,7 +35,10 @@ use uuid::Uuid;
 use zeroize::Zeroize;
 
 const STATE_MAGIC: &[u8; 10] = b"DMLSCLI001";
-const STATE_VERSION: u32 = 1;
+const STATE_VERSION: u32 = 2;
+const MAX_HISTORY_PER_CONVERSATION: usize = 10_000;
+const KEY_PACKAGE_LOW_WATERMARK: i64 = 5;
+const KEY_PACKAGE_TARGET: i64 = 10;
 const SUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
 
 #[derive(Parser)]
@@ -70,8 +76,15 @@ enum Command {
         #[arg(long, default_value_t = 10)]
         count: usize,
     },
+    /// Show this device's server inventory and automatically replenish it if low.
+    KeyPackages,
     /// List devices attached to this account.
     Devices,
+    /// Revoke one device on this account and request MLS removal from its conversations.
+    RevokeDevice {
+        #[arg(long)]
+        device_id: String,
+    },
     /// Create a local and server-side MLS conversation.
     Create {
         #[arg(long, value_enum, default_value_t = Kind::Direct)]
@@ -84,6 +97,29 @@ enum Command {
         #[arg(long)]
         account_id: String,
     },
+    /// List active MLS members and their server leaf indices.
+    Members {
+        #[arg(long)]
+        conversation: String,
+    },
+    /// Remove one device with a real MLS Remove Commit.
+    RemoveDevice {
+        #[arg(long)]
+        conversation: String,
+        #[arg(long)]
+        device_id: String,
+    },
+    /// Remove every active device belonging to an account.
+    RemoveAccount {
+        #[arg(long)]
+        conversation: String,
+        #[arg(long)]
+        account_id: String,
+    },
+    /// List revoked-device removal work visible to this group owner.
+    RemovalRequests,
+    /// Execute all pending revoked-device removals with MLS Remove Commits.
+    RemoveRevoked,
     /// Queue and send one encrypted text message.
     Send {
         #[arg(long)]
@@ -101,6 +137,85 @@ enum Command {
     Chat {
         #[arg(long)]
         conversation: String,
+    },
+    /// List local conversations, names and unread counts without contacting the server.
+    Conversations,
+    /// Show local decrypted message history and mark the conversation as read.
+    History {
+        #[arg(long)]
+        conversation: String,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// List locally configured contact aliases.
+    Contacts,
+    /// Set a local alias for an account.
+    SetAlias {
+        #[arg(long)]
+        account_id: String,
+        #[arg(long)]
+        alias: String,
+    },
+    /// Remove a local account alias.
+    RemoveAlias {
+        #[arg(long)]
+        account_id: String,
+    },
+    /// Set a local display name for a conversation.
+    SetConversationName {
+        #[arg(long)]
+        conversation: String,
+        #[arg(long)]
+        name: String,
+    },
+    /// Remove a local conversation display name.
+    ClearConversationName {
+        #[arg(long)]
+        conversation: String,
+    },
+    /// Mark one local conversation as read without displaying its history.
+    MarkRead {
+        #[arg(long)]
+        conversation: String,
+    },
+    /// Encrypted state backup, restore, verification and passphrase management.
+    State {
+        #[command(subcommand)]
+        command: StateCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum StateCommand {
+    /// Create a separately encrypted, non-overwriting backup.
+    Backup {
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long, env = "DODOMLS_BACKUP_PASSWORD")]
+        backup_password: String,
+    },
+    /// Verify backup authentication and internal MLS state without restoring it.
+    Verify {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long, env = "DODOMLS_BACKUP_PASSWORD")]
+        backup_password: String,
+    },
+    /// Atomically restore a backup; replacement requires an explicit flag.
+    Restore {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long, env = "DODOMLS_BACKUP_PASSWORD")]
+        backup_password: String,
+        #[arg(long)]
+        replace: bool,
+        #[arg(long)]
+        allow_rollback: bool,
+    },
+    /// Re-encrypt the local state with a new non-empty passphrase.
+    Reencrypt {
+        #[arg(long, env = "DODOMLS_NEW_STATE_PASSWORD")]
+        new_password: String,
     },
 }
 
@@ -130,6 +245,16 @@ struct PendingKeyPackage {
     blob: String,
 }
 
+#[derive(Debug)]
+struct KeyPackageMaintenance {
+    available: i64,
+    usable: i64,
+    expiring_soon: i64,
+    earliest_expires_at: Option<i64>,
+    pruned_local: usize,
+    published: usize,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct PendingMessage {
     conversation_id: String,
@@ -137,6 +262,26 @@ struct PendingMessage {
     client_message_id: String,
     epoch: u64,
     blob: String,
+    #[serde(default)]
+    text: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct LocalMessage {
+    id: String,
+    #[serde(default)]
+    event_id: Option<String>,
+    #[serde(default)]
+    server_seq: Option<i64>,
+    #[serde(default)]
+    sender_account_id: Option<String>,
+    sender_device_id: String,
+    #[serde(default)]
+    sender_device_name: Option<String>,
+    sent_by_me: bool,
+    text: String,
+    created_at: i64,
+    delivery_state: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -158,6 +303,12 @@ struct PendingCommit {
 #[derive(Serialize, Deserialize)]
 struct ClientState {
     version: u32,
+    #[serde(default)]
+    installation_id: String,
+    #[serde(default)]
+    generation: u64,
+    #[serde(default)]
+    rollback_key: String,
     server: String,
     account_uuid: String,
     account_id: String,
@@ -170,7 +321,17 @@ struct ClientState {
     storage: BTreeMap<String, String>,
     cursor: i64,
     conversations: BTreeMap<String, LocalConversation>,
+    #[serde(default)]
+    conversation_names: BTreeMap<String, String>,
+    #[serde(default)]
+    contact_aliases: BTreeMap<String, String>,
+    #[serde(default)]
+    unread_counts: BTreeMap<String, u64>,
+    #[serde(default)]
+    message_history: BTreeMap<String, Vec<LocalMessage>>,
     seen_event_ids: BTreeSet<String>,
+    #[serde(default)]
+    notified_removal_requests: BTreeSet<String>,
     pending_key_packages: Vec<PendingKeyPackage>,
     pending_messages: Vec<PendingMessage>,
     pending_commits: Vec<PendingCommit>,
@@ -203,7 +364,10 @@ impl StateLock {
     fn acquire(path: &Path) -> anyhow::Result<Self> {
         use std::os::fd::AsRawFd as _;
         let lock_path = path.with_extension("lock");
-        if let Some(parent) = lock_path.parent() {
+        if let Some(parent) = lock_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
             fs::create_dir_all(parent)?;
         }
         let file = fs::OpenOptions::new()
@@ -244,6 +408,10 @@ impl StateLock {
 }
 
 fn derive_key(password: &str, salt: &[u8]) -> anyhow::Result<[u8; 32]> {
+    ensure!(
+        !password.is_empty(),
+        "encryption passphrase cannot be empty"
+    );
     let mut key = [0; 32];
     Argon2::default()
         .hash_password_into(password.as_bytes(), salt, &mut key)
@@ -251,7 +419,175 @@ fn derive_key(password: &str, salt: &[u8]) -> anyhow::Result<[u8; 32]> {
     Ok(key)
 }
 
-fn save(path: &Path, password: &str, local: &mut LocalClient) -> anyhow::Result<()> {
+#[derive(Serialize, Deserialize)]
+struct RollbackGuard {
+    version: u32,
+    installation_id: String,
+    generation: u64,
+    #[serde(default)]
+    state_digest: String,
+    tag: String,
+}
+
+fn rollback_guard_path(path: &Path) -> PathBuf {
+    let mut value = path.as_os_str().to_owned();
+    value.push(".rollback");
+    PathBuf::from(value)
+}
+
+fn initialize_state_metadata(state: &mut ClientState) -> anyhow::Result<bool> {
+    ensure!(
+        state.version == 1 || state.version == STATE_VERSION,
+        "unsupported state version {}",
+        state.version
+    );
+    let mut changed = state.version != STATE_VERSION;
+    state.version = STATE_VERSION;
+    if state.installation_id.is_empty() {
+        state.installation_id = Uuid::new_v4().to_string();
+        changed = true;
+    }
+    if state.rollback_key.is_empty() {
+        let mut key = [0_u8; 32];
+        OsRng.fill_bytes(&mut key);
+        state.rollback_key = STANDARD.encode(key);
+        key.zeroize();
+        changed = true;
+    }
+    Ok(changed)
+}
+
+fn state_file_digest(path: &Path) -> anyhow::Result<String> {
+    use sha2::Digest as _;
+    Ok(STANDARD.encode(Sha256::digest(fs::read(path)?)))
+}
+
+fn legacy_state_digest(state: &ClientState) -> anyhow::Result<String> {
+    use sha2::Digest as _;
+    Ok(STANDARD.encode(Sha256::digest(serde_json::to_vec(state)?)))
+}
+
+fn rollback_tag(
+    state: &ClientState,
+    version: u32,
+    generation: u64,
+    digest: &str,
+) -> anyhow::Result<String> {
+    let key = STANDARD.decode(&state.rollback_key)?;
+    ensure!(key.len() == 32, "invalid rollback protection key");
+    let mut mac = <Hmac<Sha256> as hmac::Mac>::new_from_slice(&key)
+        .map_err(|_| anyhow::anyhow!("invalid rollback protection key"))?;
+    match version {
+        1 => mac.update(b"DodoMLS rollback guard v1\0"),
+        2 => mac.update(b"DodoMLS rollback guard v2\0"),
+        _ => bail!("unsupported rollback guard version"),
+    }
+    mac.update(state.installation_id.as_bytes());
+    mac.update(&generation.to_be_bytes());
+    mac.update(digest.as_bytes());
+    Ok(STANDARD.encode(mac.finalize().into_bytes()))
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let temporary = path.with_extension(format!("tmp-{}", Uuid::new_v4()));
+    let write_result = (|| -> anyhow::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let mut file = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&temporary)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+        }
+        #[cfg(not(unix))]
+        fs::write(&temporary, bytes)?;
+        fs::rename(&temporary, path)?;
+        #[cfg(unix)]
+        fs::File::open(parent)?.sync_all()?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    write_result
+}
+
+fn write_guard(path: &Path, state: &ClientState) -> anyhow::Result<()> {
+    let digest = state_file_digest(path)?;
+    let guard = RollbackGuard {
+        version: 2,
+        installation_id: state.installation_id.clone(),
+        generation: state.generation,
+        state_digest: digest.clone(),
+        tag: rollback_tag(state, 2, state.generation, &digest)?,
+    };
+    write_atomic(&rollback_guard_path(path), &serde_json::to_vec(&guard)?)
+}
+
+fn enforce_rollback_guard(path: &Path, state: &ClientState) -> anyhow::Result<()> {
+    let guard_path = rollback_guard_path(path);
+    if !guard_path.exists() {
+        bail!(
+            "rollback guard is missing; use `state restore` with a verified backup instead of copying state files directly"
+        );
+    }
+    let guard: RollbackGuard = serde_json::from_slice(&fs::read(&guard_path)?)?;
+    ensure!(
+        guard.version == 1 || guard.version == 2,
+        "unsupported rollback guard version"
+    );
+    ensure!(
+        guard.installation_id == state.installation_id,
+        "state installation does not match its rollback guard"
+    );
+    let provided = STANDARD.decode(&guard.tag)?;
+    let mut mac =
+        <Hmac<Sha256> as hmac::Mac>::new_from_slice(&STANDARD.decode(&state.rollback_key)?)
+            .map_err(|_| anyhow::anyhow!("invalid rollback protection key"))?;
+    match guard.version {
+        1 => mac.update(b"DodoMLS rollback guard v1\0"),
+        2 => mac.update(b"DodoMLS rollback guard v2\0"),
+        _ => unreachable!(),
+    }
+    mac.update(state.installation_id.as_bytes());
+    mac.update(&guard.generation.to_be_bytes());
+    if !guard.state_digest.is_empty() {
+        mac.update(guard.state_digest.as_bytes());
+    }
+    mac.verify_slice(&provided)
+        .map_err(|_| anyhow::anyhow!("rollback guard authentication failed"))?;
+    ensure!(
+        state.generation >= guard.generation,
+        "state rollback detected: file generation {} is older than protected generation {}",
+        state.generation,
+        guard.generation
+    );
+    if state.generation == guard.generation && !guard.state_digest.is_empty() {
+        let actual_digest = if guard.version == 1 {
+            legacy_state_digest(state)?
+        } else {
+            state_file_digest(path)?
+        };
+        ensure!(
+            guard.state_digest == actual_digest,
+            "state file was replaced"
+        );
+    }
+    if state.generation > guard.generation || guard.state_digest.is_empty() || guard.version < 2 {
+        write_guard(path, state)?;
+    }
+    Ok(())
+}
+
+fn capture_storage(local: &mut LocalClient) -> anyhow::Result<()> {
     local.state.storage = local
         .provider
         .storage()
@@ -261,7 +597,11 @@ fn save(path: &Path, password: &str, local: &mut LocalClient) -> anyhow::Result<
         .iter()
         .map(|(key, value)| (STANDARD.encode(key), STANDARD.encode(value)))
         .collect();
-    let mut plaintext = serde_json::to_vec(&local.state)?;
+    Ok(())
+}
+
+fn write_encrypted(path: &Path, password: &str, state: &ClientState) -> anyhow::Result<()> {
+    let mut plaintext = serde_json::to_vec(state)?;
     let mut salt = [0; 16];
     let mut nonce = [0; 24];
     OsRng.fill_bytes(&mut salt);
@@ -277,33 +617,28 @@ fn save(path: &Path, password: &str, local: &mut LocalClient) -> anyhow::Result<
     output.extend_from_slice(&salt);
     output.extend_from_slice(&nonce);
     output.extend_from_slice(&encrypted);
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    let temporary = path.with_extension(format!("tmp-{}", Uuid::new_v4()));
-    let write_result = (|| -> anyhow::Result<()> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            let mut file = fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(&temporary)?;
-            file.write_all(&output)?;
-            file.sync_all()?;
-        }
-        #[cfg(not(unix))]
-        fs::write(&temporary, &output)?;
-        fs::rename(&temporary, path)?;
-        Ok(())
-    })();
-    if write_result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    write_result
+    write_atomic(path, &output)
 }
 
-fn load(path: &Path, password: &str) -> anyhow::Result<LocalClient> {
+fn save_snapshot(path: &Path, password: &str, local: &mut LocalClient) -> anyhow::Result<()> {
+    initialize_state_metadata(&mut local.state)?;
+    capture_storage(local)?;
+    write_encrypted(path, password, &local.state)
+}
+
+fn save(path: &Path, password: &str, local: &mut LocalClient) -> anyhow::Result<()> {
+    initialize_state_metadata(&mut local.state)?;
+    capture_storage(local)?;
+    local.state.generation = local
+        .state
+        .generation
+        .checked_add(1)
+        .context("state generation exhausted")?;
+    write_encrypted(path, password, &local.state)?;
+    write_guard(path, &local.state)
+}
+
+fn decrypt_state(path: &Path, password: &str) -> anyhow::Result<(LocalClient, bool)> {
     let input = fs::read(path).with_context(|| format!("read state file {}", path.display()))?;
     if input.len() < 50 || &input[..10] != STATE_MAGIC {
         bail!("invalid DodoMLS CLI state file");
@@ -315,7 +650,7 @@ fn load(path: &Path, password: &str) -> anyhow::Result<LocalClient> {
     key.zeroize();
     let mut state: ClientState = serde_json::from_slice(&plaintext)?;
     plaintext.zeroize();
-    ensure!(state.version == STATE_VERSION, "unsupported state version");
+    let migrated = initialize_state_metadata(&mut state)?;
     let provider = OpenMlsRustCrypto::default();
     {
         let mut values = provider
@@ -327,7 +662,21 @@ fn load(path: &Path, password: &str) -> anyhow::Result<LocalClient> {
             values.insert(STANDARD.decode(key)?, STANDARD.decode(value)?);
         }
     }
-    Ok(LocalClient { state, provider })
+    Ok((LocalClient { state, provider }, migrated))
+}
+
+fn load_snapshot(path: &Path, password: &str) -> anyhow::Result<LocalClient> {
+    decrypt_state(path, password).map(|(local, _)| local)
+}
+
+fn load(path: &Path, password: &str) -> anyhow::Result<LocalClient> {
+    let (mut local, migrated) = decrypt_state(path, password)?;
+    if migrated {
+        save(path, password, &mut local)?;
+    } else {
+        enforce_rollback_guard(path, &local.state)?;
+    }
+    Ok(local)
 }
 
 async fn request(
@@ -511,6 +860,32 @@ async fn queue_key_packages(
     save(path, password, local)
 }
 
+fn prune_expired_pending_key_packages(local: &mut LocalClient) -> anyhow::Result<usize> {
+    let timestamp = chrono::Utc::now().timestamp();
+    let mut retained = Vec::with_capacity(local.state.pending_key_packages.len());
+    let mut pruned = 0;
+    for pending in std::mem::take(&mut local.state.pending_key_packages) {
+        if pending.expires_at > timestamp {
+            retained.push(pending);
+            continue;
+        }
+        let key_package = KeyPackageIn::tls_deserialize_exact(STANDARD.decode(&pending.blob)?)?
+            .validate(local.provider.crypto(), ProtocolVersion::Mls10)
+            .context("validate expired local KeyPackage for cleanup")?;
+        local
+            .provider
+            .storage()
+            .delete_key_package(&key_package.hash_ref(local.provider.crypto())?)?;
+        local
+            .provider
+            .storage()
+            .delete_encryption_key_pair(key_package.leaf_node().encryption_key())?;
+        pruned += 1;
+    }
+    local.state.pending_key_packages = retained;
+    Ok(pruned)
+}
+
 async fn flush_key_packages(http: &Client, local: &mut LocalClient) -> anyhow::Result<usize> {
     if local.state.pending_key_packages.is_empty() {
         return Ok(0);
@@ -542,6 +917,90 @@ async fn flush_key_packages(http: &Client, local: &mut LocalClient) -> anyhow::R
     let count = local.state.pending_key_packages.len();
     local.state.pending_key_packages.clear();
     Ok(count)
+}
+
+async fn fetch_key_package_inventory(
+    http: &Client,
+    local: &LocalClient,
+) -> anyhow::Result<(i64, i64, i64, Option<i64>)> {
+    let inventory = request(
+        http,
+        Method::GET,
+        format!("{}/v1/key-packages/inventory", local.state.server),
+        Some(&local.state.access_token),
+        None,
+    )
+    .await?;
+    Ok((
+        inventory["available"]
+            .as_i64()
+            .context("inventory is missing available")?,
+        inventory["usable"]
+            .as_i64()
+            .context("inventory is missing usable")?,
+        inventory["expiring_soon"]
+            .as_i64()
+            .context("inventory is missing expiring_soon")?,
+        inventory["earliest_expires_at"].as_i64(),
+    ))
+}
+
+async fn maintain_key_package_inventory(
+    http: &Client,
+    local: &mut LocalClient,
+    path: &Path,
+    password: &str,
+) -> anyhow::Result<KeyPackageMaintenance> {
+    let pruned_local = prune_expired_pending_key_packages(local)?;
+    if pruned_local > 0 {
+        save(path, password, local)?;
+    }
+    let retried = flush_key_packages(http, local).await?;
+    if retried > 0 {
+        save(path, password, local)?;
+    }
+    let (_, usable, _, _) = fetch_key_package_inventory(http, local).await?;
+    let replenish = if usable < KEY_PACKAGE_LOW_WATERMARK {
+        usize::try_from(KEY_PACKAGE_TARGET - usable.max(0))?
+    } else {
+        0
+    };
+    let published = if replenish > 0 {
+        queue_key_packages(local, path, password, replenish).await?;
+        let published = flush_key_packages(http, local).await?;
+        save(path, password, local)?;
+        published
+    } else {
+        0
+    };
+    let (available, usable, expiring_soon, earliest_expires_at) =
+        fetch_key_package_inventory(http, local).await?;
+    Ok(KeyPackageMaintenance {
+        available,
+        usable,
+        expiring_soon,
+        earliest_expires_at,
+        pruned_local,
+        published: retried + published,
+    })
+}
+
+fn print_key_package_maintenance(maintenance: &KeyPackageMaintenance) {
+    println!("key_packages_available={}", maintenance.available);
+    println!("key_packages_usable={}", maintenance.usable);
+    println!(
+        "key_packages_expiring_within_7_days={}",
+        maintenance.expiring_soon
+    );
+    println!(
+        "key_packages_earliest_expiry={}",
+        maintenance
+            .earliest_expires_at
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "none".into())
+    );
+    println!("key_packages_published={}", maintenance.published);
+    println!("key_packages_pruned_local={}", maintenance.pruned_local);
 }
 
 async fn flush_commits(http: &Client, local: &mut LocalClient) -> anyhow::Result<usize> {
@@ -577,7 +1036,10 @@ async fn flush_commits(http: &Client, local: &mut LocalClient) -> anyhow::Result
 async fn flush_messages(http: &Client, local: &mut LocalClient) -> anyhow::Result<usize> {
     let mut sent = 0;
     while let Some(pending) = local.state.pending_messages.first() {
-        request(
+        let conversation_id = pending.conversation_id.clone();
+        let client_message_id = pending.client_message_id.clone();
+        let pending_text = pending.text.clone();
+        let accepted = request(
             http,
             Method::POST,
             format!(
@@ -593,6 +1055,42 @@ async fn flush_messages(http: &Client, local: &mut LocalClient) -> anyhow::Resul
             })),
         )
         .await?;
+        let event_id = accepted["event_id"].as_str().map(str::to_owned);
+        let server_seq = accepted["server_seq"].as_i64();
+        if let Some(message) = local
+            .state
+            .message_history
+            .get_mut(&conversation_id)
+            .and_then(|history| {
+                history
+                    .iter_mut()
+                    .find(|message| message.id == client_message_id)
+            })
+        {
+            message.delivery_state = "sent".into();
+            message.event_id = event_id;
+            message.server_seq = server_seq;
+        } else if !pending_text.is_empty() {
+            let account_id = local.state.account_id.clone();
+            let device_id = local.state.device_id.clone();
+            let device_name = local.state.device_name.clone();
+            append_history(
+                &mut local.state,
+                &conversation_id,
+                LocalMessage {
+                    id: client_message_id,
+                    event_id,
+                    server_seq,
+                    sender_account_id: Some(account_id),
+                    sender_device_id: device_id,
+                    sender_device_name: Some(device_name),
+                    sent_by_me: true,
+                    text: pending_text,
+                    created_at: chrono::Utc::now().timestamp(),
+                    delivery_state: "sent".into(),
+                },
+            );
+        }
         local.state.pending_messages.remove(0);
         sent += 1;
     }
@@ -664,7 +1162,63 @@ async fn ack_welcomes(
     Ok(())
 }
 
-async fn sync_events(http: &Client, local: &mut LocalClient) -> anyhow::Result<Vec<String>> {
+fn append_history(state: &mut ClientState, conversation_id: &str, message: LocalMessage) {
+    let history = state
+        .message_history
+        .entry(conversation_id.to_owned())
+        .or_default();
+    if history.iter().any(|existing| existing.id == message.id) {
+        return;
+    }
+    history.push(message);
+    let excess = history.len().saturating_sub(MAX_HISTORY_PER_CONVERSATION);
+    if excess > 0 {
+        history.drain(..excess);
+    }
+}
+
+fn sender_label(state: &ClientState, message: &LocalMessage) -> String {
+    if message.sent_by_me {
+        return "me".into();
+    }
+    if let Some(account_id) = message.sender_account_id.as_deref()
+        && let Some(alias) = state.contact_aliases.get(account_id)
+    {
+        return alias.clone();
+    }
+    message
+        .sender_device_name
+        .clone()
+        .or_else(|| message.sender_account_id.clone())
+        .unwrap_or_else(|| message.sender_device_id.clone())
+}
+
+fn format_history_message(
+    state: &ClientState,
+    conversation_id: &str,
+    message: &LocalMessage,
+) -> String {
+    let timestamp = chrono::DateTime::from_timestamp(message.created_at, 0)
+        .map(|value| value.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+        .unwrap_or_else(|| message.created_at.to_string());
+    let delivery = if message.sent_by_me && message.delivery_state != "sent" {
+        format!(" ({})", message.delivery_state)
+    } else {
+        String::new()
+    };
+    format!(
+        "[{}] [{timestamp}] {}: {}{delivery}",
+        conversation_label(state, conversation_id),
+        sender_label(state, message),
+        message.text
+    )
+}
+
+async fn sync_events(
+    http: &Client,
+    local: &mut LocalClient,
+    active_conversation: Option<&str>,
+) -> anyhow::Result<Vec<String>> {
     let response = request(
         http,
         Method::GET,
@@ -685,7 +1239,27 @@ async fn sync_events(http: &Client, local: &mut LocalClient) -> anyhow::Result<V
         let event_id = field(event, "event_id")?;
         let conversation_id = field(event, "conversation_id")?;
         let sender = field(event, "sender_device_id")?;
-        if local.state.seen_event_ids.contains(&event_id) || sender == local.state.device_id {
+        if local.state.seen_event_ids.contains(&event_id) {
+            local.state.cursor = server_seq;
+            local.state.seen_event_ids.insert(event_id);
+            continue;
+        }
+        if sender == local.state.device_id {
+            if let Some(client_message_id) = event["client_message_id"].as_str()
+                && let Some(message) = local
+                    .state
+                    .message_history
+                    .get_mut(&conversation_id)
+                    .and_then(|history| {
+                        history
+                            .iter_mut()
+                            .find(|message| message.id == client_message_id)
+                    })
+            {
+                message.event_id = Some(event_id.clone());
+                message.server_seq = Some(server_seq);
+                message.delivery_state = "sent".into();
+            }
             local.state.cursor = server_seq;
             local.state.seen_event_ids.insert(event_id);
             continue;
@@ -698,11 +1272,58 @@ async fn sync_events(http: &Client, local: &mut LocalClient) -> anyhow::Result<V
         match processed.into_content() {
             ProcessedMessageContent::ApplicationMessage(message) => {
                 let text = String::from_utf8(message.into_bytes())?;
-                messages.push(format!("[{conversation_id}] {sender}: {text}"));
+                let history_message = LocalMessage {
+                    id: event_id.clone(),
+                    event_id: Some(event_id.clone()),
+                    server_seq: Some(server_seq),
+                    sender_account_id: event["sender_account_id"].as_str().map(str::to_owned),
+                    sender_device_id: sender,
+                    sender_device_name: event["sender_device_name"].as_str().map(str::to_owned),
+                    sent_by_me: false,
+                    text,
+                    created_at: event["created_at"]
+                        .as_i64()
+                        .unwrap_or_else(|| chrono::Utc::now().timestamp()),
+                    delivery_state: "received".into(),
+                };
+                messages.push(format_history_message(
+                    &local.state,
+                    &conversation_id,
+                    &history_message,
+                ));
+                append_history(&mut local.state, &conversation_id, history_message);
+                if active_conversation != Some(conversation_id.as_str()) {
+                    let unread = local
+                        .state
+                        .unread_counts
+                        .entry(conversation_id.clone())
+                        .or_default();
+                    *unread = unread.saturating_add(1);
+                }
             }
             ProcessedMessageContent::StagedCommitMessage(commit) => {
                 group.merge_staged_commit(&local.provider, *commit)?;
-                group.set_configuration(local.provider.storage(), &ciphertext_config())?;
+                if group.is_active() {
+                    group.set_configuration(local.provider.storage(), &ciphertext_config())?;
+                    messages.push(format!(
+                        "[{conversation_id}] system: membership changed at epoch {}",
+                        group.epoch().as_u64()
+                    ));
+                } else {
+                    group.delete(local.provider.storage())?;
+                    local.state.conversations.remove(&conversation_id);
+                    local
+                        .state
+                        .pending_messages
+                        .retain(|pending| pending.conversation_id != conversation_id);
+                    local
+                        .state
+                        .pending_commits
+                        .retain(|pending| pending.conversation_id != conversation_id);
+                    messages.push(format!(
+                        "[{conversation_id}] system: this device was removed; local MLS group secrets were deleted"
+                    ));
+                }
             }
             _ => bail!("unsupported MLS event content for {event_id}"),
         }
@@ -729,9 +1350,10 @@ async fn do_sync(
     local: &mut LocalClient,
     path: &Path,
     password: &str,
+    active_conversation: Option<&str>,
 ) -> anyhow::Result<Vec<String>> {
     let welcome_ids = receive_welcomes(http, local).await?;
-    let messages = sync_events(http, local).await?;
+    let messages = sync_events(http, local, active_conversation).await?;
     save(path, password, local)?;
     ack_welcomes(http, local, &welcome_ids).await?;
     ack_cursor(http, local).await?;
@@ -758,14 +1380,333 @@ async fn queue_message(
     let epoch = group.epoch().as_u64();
     let message =
         group.create_message(&local.provider, &local.state.mls_signer, text.as_bytes())?;
+    let client_message_id = Uuid::new_v4().to_string();
     local.state.pending_messages.push(PendingMessage {
         conversation_id: conversation_id.into(),
         request_id: Uuid::new_v4().to_string(),
-        client_message_id: Uuid::new_v4().to_string(),
+        client_message_id: client_message_id.clone(),
         epoch,
         blob: STANDARD.encode(message.tls_serialize_detached()?),
+        text: text.into(),
+    });
+    let account_id = local.state.account_id.clone();
+    let device_id = local.state.device_id.clone();
+    let device_name = local.state.device_name.clone();
+    append_history(
+        &mut local.state,
+        conversation_id,
+        LocalMessage {
+            id: client_message_id,
+            event_id: None,
+            server_seq: None,
+            sender_account_id: Some(account_id),
+            sender_device_id: device_id,
+            sender_device_name: Some(device_name),
+            sent_by_me: true,
+            text: text.into(),
+            created_at: chrono::Utc::now().timestamp(),
+            delivery_state: "pending".into(),
+        },
+    );
+    save(path, password, local)
+}
+
+async fn fetch_members(
+    http: &Client,
+    local: &LocalClient,
+    conversation_id: &str,
+) -> anyhow::Result<Vec<Value>> {
+    let response = request(
+        http,
+        Method::GET,
+        format!(
+            "{}/v1/conversations/{conversation_id}/members",
+            local.state.server
+        ),
+        Some(&local.state.access_token),
+        None,
+    )
+    .await?;
+    response
+        .as_array()
+        .cloned()
+        .context("members response is not an array")
+}
+
+async fn fetch_removal_requests(http: &Client, local: &LocalClient) -> anyhow::Result<Vec<Value>> {
+    let response = request(
+        http,
+        Method::GET,
+        format!("{}/v1/membership-removal-requests", local.state.server),
+        Some(&local.state.access_token),
+        None,
+    )
+    .await?;
+    response
+        .as_array()
+        .cloned()
+        .context("membership removal response is not an array")
+}
+
+async fn queue_remove_commit(
+    http: &Client,
+    local: &mut LocalClient,
+    path: &Path,
+    password: &str,
+    conversation_id: &str,
+    target_device_ids: &[String],
+) -> anyhow::Result<()> {
+    let targets: BTreeSet<_> = target_device_ids.iter().cloned().collect();
+    ensure!(!targets.is_empty(), "no devices selected for removal");
+    ensure!(
+        !targets.contains(&local.state.device_id),
+        "the committing device cannot remove itself"
+    );
+    ensure!(
+        !local
+            .state
+            .pending_commits
+            .iter()
+            .any(|pending| pending.conversation_id == conversation_id),
+        "conversation already has a pending Commit; run retry first"
+    );
+    let members = fetch_members(http, local, conversation_id).await?;
+    let mut leaf_indices = Vec::with_capacity(targets.len());
+    for target in &targets {
+        let member = members
+            .iter()
+            .find(|member| member["device_id"].as_str() == Some(target))
+            .with_context(|| format!("device {target} is not an active conversation member"))?;
+        let leaf = member["leaf_index"]
+            .as_i64()
+            .context("member has no leaf_index")?;
+        leaf_indices.push(LeafNodeIndex::new(
+            u32::try_from(leaf).context("member leaf_index is out of range")?,
+        ));
+    }
+
+    let mut group = load_group(local, conversation_id)?;
+    group.set_configuration(local.provider.storage(), &plaintext_join_config())?;
+    let expected_epoch = group.epoch().as_u64();
+    let (commit, _, _) =
+        group.remove_members(&local.provider, &local.state.mls_signer, &leaf_indices)?;
+    let target_device_ids: Vec<_> = targets.into_iter().collect();
+    let intent = request(
+        http,
+        Method::POST,
+        format!(
+            "{}/v1/conversations/{conversation_id}/membership-intents",
+            local.state.server
+        ),
+        Some(&local.state.access_token),
+        Some(json!({
+            "expected_epoch": expected_epoch,
+            "delta": {
+                "add_device_ids": [],
+                "add_key_package_refs": {},
+                "remove_device_ids": target_device_ids
+            }
+        })),
+    )
+    .await?;
+    local.state.pending_commits.push(PendingCommit {
+        conversation_id: conversation_id.into(),
+        request_id: Uuid::new_v4().to_string(),
+        intent_id: field(&intent, "intent_id")?,
+        expected_epoch,
+        blob: STANDARD.encode(commit.tls_serialize_detached()?),
+        welcomes: Vec::new(),
     });
     save(path, password, local)
+}
+
+fn validate_local_state(local: &LocalClient) -> anyhow::Result<()> {
+    Uuid::parse_str(&local.state.installation_id).context("invalid installation_id")?;
+    Uuid::parse_str(&local.state.account_uuid).context("invalid account_uuid")?;
+    Uuid::parse_str(&local.state.account_id).context("invalid account_id")?;
+    Uuid::parse_str(&local.state.device_id).context("invalid device_id")?;
+    ensure!(local.state.cursor >= 0, "state cursor is negative");
+    ensure!(
+        STANDARD.decode(&local.state.rollback_key)?.len() == 32,
+        "invalid rollback protection key"
+    );
+    auth_key(&local.state)?;
+    ensure!(
+        SignatureKeyPair::read(
+            local.provider.storage(),
+            local.state.mls_signer.public(),
+            SUITE.signature_algorithm(),
+        )
+        .is_some(),
+        "MLS signature key is missing from provider storage"
+    );
+    let mut pending_conversations = BTreeSet::new();
+    for pending in &local.state.pending_commits {
+        ensure!(
+            pending_conversations.insert(&pending.conversation_id),
+            "multiple pending Commits exist for one conversation"
+        );
+    }
+    for conversation_id in local.state.conversations.keys() {
+        Uuid::parse_str(conversation_id).context("invalid local conversation id")?;
+        let group = MlsGroup::load(
+            local.provider.storage(),
+            &GroupId::from_slice(conversation_id.as_bytes()),
+        )?
+        .with_context(|| format!("MLS group {conversation_id} is missing from storage"))?;
+        ensure!(
+            group.is_active(),
+            "local MLS group {conversation_id} is inactive"
+        );
+    }
+    for pending in &local.state.pending_messages {
+        ensure!(
+            local
+                .state
+                .conversations
+                .contains_key(&pending.conversation_id),
+            "message outbox references an unknown conversation"
+        );
+    }
+    for (account_id, alias) in &local.state.contact_aliases {
+        Uuid::parse_str(account_id).context("invalid contact account id")?;
+        ensure!(
+            validate_local_label(alias, "alias", 64)? == *alias,
+            "contact alias is not normalized"
+        );
+    }
+    for (conversation_id, name) in &local.state.conversation_names {
+        Uuid::parse_str(conversation_id).context("invalid named conversation id")?;
+        ensure!(
+            validate_local_label(name, "conversation name", 128)? == *name,
+            "conversation name is not normalized"
+        );
+    }
+    for (conversation_id, messages) in &local.state.message_history {
+        Uuid::parse_str(conversation_id).context("invalid history conversation id")?;
+        ensure!(
+            messages.len() <= MAX_HISTORY_PER_CONVERSATION,
+            "conversation history exceeds the local retention limit"
+        );
+        let mut ids = BTreeSet::new();
+        for message in messages {
+            ensure!(!message.id.is_empty(), "history message id is empty");
+            ensure!(
+                ids.insert(&message.id),
+                "duplicate local history message id"
+            );
+            Uuid::parse_str(&message.sender_device_id)
+                .context("invalid history sender device id")?;
+            if let Some(account_id) = &message.sender_account_id {
+                Uuid::parse_str(account_id).context("invalid history sender account id")?;
+            }
+            ensure!(
+                matches!(
+                    message.delivery_state.as_str(),
+                    "pending" | "sent" | "received"
+                ),
+                "invalid history delivery state"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn auxiliary_snapshot_path(path: &Path, purpose: &str) -> PathBuf {
+    let mut value = path.as_os_str().to_owned();
+    value.push(format!(
+        ".{purpose}-{}-{}.backup",
+        chrono::Utc::now().format("%Y%m%dT%H%M%SZ"),
+        Uuid::new_v4()
+    ));
+    PathBuf::from(value)
+}
+
+fn create_backup(
+    state_path: &Path,
+    state_password: &str,
+    output: &Path,
+    backup_password: &str,
+    local: &mut LocalClient,
+) -> anyhow::Result<()> {
+    ensure!(
+        !backup_password.is_empty(),
+        "backup passphrase cannot be empty"
+    );
+    ensure!(
+        state_path != output,
+        "backup output must differ from state path"
+    );
+    ensure!(!output.exists(), "backup output already exists");
+    save(state_path, state_password, local)?;
+    validate_local_state(local)?;
+    save_snapshot(output, backup_password, local)
+}
+
+fn verify_backup(path: &Path, password: &str) -> anyhow::Result<LocalClient> {
+    ensure!(!password.is_empty(), "backup passphrase cannot be empty");
+    let local = load_snapshot(path, password)?;
+    validate_local_state(&local)?;
+    Ok(local)
+}
+
+fn restore_backup(
+    target: &Path,
+    target_password: &str,
+    input: &Path,
+    backup_password: &str,
+    replace: bool,
+    allow_rollback: bool,
+) -> anyhow::Result<(LocalClient, Option<PathBuf>)> {
+    ensure!(target != input, "backup input must differ from state path");
+    let mut imported = verify_backup(input, backup_password)?;
+    let safety_backup = if target.exists() {
+        ensure!(
+            replace,
+            "state file exists; use --replace to restore over it"
+        );
+        let mut current = load(target, target_password)?;
+        validate_local_state(&current)?;
+        if imported.state.installation_id == current.state.installation_id {
+            ensure!(
+                allow_rollback || imported.state.generation >= current.state.generation,
+                "backup rollback rejected: backup generation {} is older than current generation {}; use --allow-rollback only after confirming no newer client state will be used",
+                imported.state.generation,
+                current.state.generation
+            );
+        }
+        let safety = auxiliary_snapshot_path(target, "pre-restore");
+        save_snapshot(&safety, target_password, &mut current)?;
+        Some(safety)
+    } else {
+        None
+    };
+    save(target, target_password, &mut imported)?;
+    let restored = load(target, target_password)?;
+    validate_local_state(&restored)?;
+    Ok((restored, safety_backup))
+}
+
+fn reencrypt_state(
+    path: &Path,
+    old_password: &str,
+    new_password: &str,
+    local: &mut LocalClient,
+) -> anyhow::Result<PathBuf> {
+    ensure!(
+        !new_password.is_empty(),
+        "new state passphrase cannot be empty"
+    );
+    ensure!(
+        new_password != old_password,
+        "new state passphrase must differ from the current passphrase"
+    );
+    validate_local_state(local)?;
+    let safety = auxiliary_snapshot_path(path, "pre-reencrypt");
+    save_snapshot(&safety, old_password, local)?;
+    save(path, new_password, local)?;
+    load(path, new_password).context("verify re-encrypted state")?;
+    Ok(safety)
 }
 
 fn print_status(local: &ClientState, path: &Path) {
@@ -774,10 +1715,21 @@ fn print_status(local: &ClientState, path: &Path) {
     println!("account_id={}", local.account_id);
     println!("device_id={}", local.device_id);
     println!("device_name={}", local.device_name);
+    println!("installation_id={}", local.installation_id);
+    println!("state_generation={}", local.generation);
     println!("cursor={}", local.cursor);
+    println!(
+        "unread={}",
+        local.unread_counts.values().copied().sum::<u64>()
+    );
     println!("conversations={}", local.conversations.len());
     for (id, conversation) in &local.conversations {
-        println!("  {id} ({})", conversation.kind);
+        println!(
+            "  {} id={id} kind={} unread={}",
+            conversation_label(local, id),
+            conversation.kind,
+            local.unread_counts.get(id).copied().unwrap_or(0)
+        );
     }
     println!(
         "outbox=key_packages:{}, commits:{}, messages:{}",
@@ -785,6 +1737,68 @@ fn print_status(local: &ClientState, path: &Path) {
         local.pending_commits.len(),
         local.pending_messages.len()
     );
+}
+
+fn conversation_label(state: &ClientState, conversation_id: &str) -> String {
+    state
+        .conversation_names
+        .get(conversation_id)
+        .cloned()
+        .unwrap_or_else(|| conversation_id.to_owned())
+}
+
+fn conversation_exists_locally(state: &ClientState, conversation_id: &str) -> bool {
+    state.conversations.contains_key(conversation_id)
+        || state.message_history.contains_key(conversation_id)
+        || state.conversation_names.contains_key(conversation_id)
+}
+
+fn print_conversations(state: &ClientState) {
+    let mut ids: BTreeSet<&str> = state.conversations.keys().map(String::as_str).collect();
+    ids.extend(state.message_history.keys().map(String::as_str));
+    ids.extend(state.conversation_names.keys().map(String::as_str));
+    for id in ids {
+        let kind = state
+            .conversations
+            .get(id)
+            .map(|conversation| conversation.kind.as_str())
+            .unwrap_or("archived");
+        let message_count = state.message_history.get(id).map(Vec::len).unwrap_or(0);
+        println!(
+            "{} id={id} kind={kind} unread={} messages={message_count}",
+            conversation_label(state, id),
+            state.unread_counts.get(id).copied().unwrap_or(0)
+        );
+    }
+}
+
+fn print_history(state: &ClientState, conversation_id: &str, limit: usize) {
+    let history = state.message_history.get(conversation_id);
+    let start = history
+        .map(|messages| messages.len().saturating_sub(limit))
+        .unwrap_or(0);
+    if let Some(messages) = history {
+        for message in &messages[start..] {
+            println!(
+                "{}",
+                format_history_message(state, conversation_id, message)
+            );
+        }
+    }
+}
+
+fn validate_local_label(value: &str, kind: &str, maximum: usize) -> anyhow::Result<String> {
+    let trimmed = value.trim();
+    ensure!(!trimmed.is_empty(), "{kind} cannot be empty");
+    ensure!(
+        trimmed.chars().count() <= maximum,
+        "{kind} must be at most {maximum} characters"
+    );
+    ensure!(
+        !trimmed.chars().any(char::is_control),
+        "{kind} cannot contain control characters"
+    );
+    Ok(trimmed.to_owned())
 }
 
 fn websocket_url(server: &str) -> anyhow::Result<String> {
@@ -818,10 +1832,28 @@ async fn synchronize_and_print(
     local: &mut LocalClient,
     path: &Path,
     password: &str,
+    active_conversation: Option<&str>,
 ) -> anyhow::Result<usize> {
-    let messages = do_sync(http, local, path, password).await?;
+    let messages = do_sync(http, local, path, password, active_conversation).await?;
     for message in &messages {
         println!("{message}");
+    }
+    let removals = fetch_removal_requests(http, local).await?;
+    let mut changed = false;
+    for removal in removals {
+        let id = field(&removal, "id")?;
+        if local.state.notified_removal_requests.insert(id) {
+            let conversation_id = field(&removal, "conversation_id")?;
+            let device_id = field(&removal, "target_device_id")?;
+            let device_name = field(&removal, "target_device_name")?;
+            println!(
+                "[{conversation_id}] security: revoked device {device_name} ({device_id}) awaits MLS removal; run remove-revoked"
+            );
+            changed = true;
+        }
+    }
+    if changed {
+        save(path, password, local)?;
     }
     Ok(messages.len())
 }
@@ -834,8 +1866,11 @@ async fn realtime_loop(
     conversation: Option<&str>,
 ) -> anyhow::Result<()> {
     let (keys, commits, messages) = flush_all(http, local).await?;
+    if let Some(id) = conversation {
+        local.state.unread_counts.remove(id);
+    }
     save(path, password, local)?;
-    let received = synchronize_and_print(http, local, path, password).await?;
+    let received = synchronize_and_print(http, local, path, password, conversation).await?;
     println!(
         "realtime starting: received={received} retried_key_packages={keys} retried_commits={commits} retried_messages={messages}"
     );
@@ -850,6 +1885,10 @@ async fn realtime_loop(
 
     let mut input = BufReader::new(tokio::io::stdin()).lines();
     let mut backoff_seconds = 1_u64;
+    let mut key_package_maintenance = tokio::time::interval_at(
+        Instant::now() + Duration::from_secs(15 * 60),
+        Duration::from_secs(15 * 60),
+    );
     loop {
         let mut request = websocket_url(&local.state.server)?.into_client_request()?;
         request.headers_mut().insert(
@@ -903,9 +1942,9 @@ async fn realtime_loop(
                         "" => {}
                         ":quit" => return Ok(()),
                         ":status" => print_status(&local.state, path),
-                        ":sync" => { synchronize_and_print(http, local, path, password).await?; }
+                        ":sync" => { synchronize_and_print(http, local, path, password, conversation).await?; }
                         text => {
-                            synchronize_and_print(http, local, path, password).await?;
+                            synchronize_and_print(http, local, path, password, conversation).await?;
                             let id = conversation.expect("chat branch requires conversation");
                             queue_message(local, path, password, id, text).await?;
                             flush_messages(http, local).await?;
@@ -920,7 +1959,7 @@ async fn realtime_loop(
                     Some(Ok(WsMessage::Text(text))) => {
                         last_activity = Instant::now();
                         if notification_requires_sync(&text) {
-                            if let Err(error) = synchronize_and_print(http, local, path, password).await {
+                            if let Err(error) = synchronize_and_print(http, local, path, password, conversation).await {
                                 eprintln!("automatic sync failed: {error}");
                                 break;
                             }
@@ -955,6 +1994,21 @@ async fn realtime_loop(
                         break;
                     }
                     save(path, password, local)?;
+                }
+                _ = key_package_maintenance.tick() => {
+                    match maintain_key_package_inventory(http, local, path, password).await {
+                        Ok(maintenance) if maintenance.published > 0 || maintenance.pruned_local > 0 => {
+                            println!(
+                                "automatic KeyPackage maintenance: published={} pruned_local={} available={} usable={}",
+                                maintenance.published,
+                                maintenance.pruned_local,
+                                maintenance.available,
+                                maintenance.usable
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(error) => eprintln!("automatic KeyPackage maintenance failed: {error}"),
+                    }
                 }
             }
         }
@@ -998,12 +2052,57 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    if let Command::State {
+        command: StateCommand::Verify {
+            input,
+            backup_password,
+        },
+    } = &args.command
+    {
+        let local = verify_backup(input, backup_password)?;
+        println!("backup_valid=true");
+        println!("installation_id={}", local.state.installation_id);
+        println!("generation={}", local.state.generation);
+        println!("account_id={}", local.state.account_id);
+        println!("device_id={}", local.state.device_id);
+        println!("conversations={}", local.state.conversations.len());
+        return Ok(());
+    }
+
     let password = args
         .password
         .as_deref()
         .context("use --password or DODOMLS_STATE_PASSWORD")?;
     ensure!(!password.is_empty(), "state password cannot be empty");
     let _state_lock = StateLock::acquire(&args.state)?;
+
+    if let Command::State {
+        command:
+            StateCommand::Restore {
+                input,
+                backup_password,
+                replace,
+                allow_rollback,
+            },
+    } = &args.command
+    {
+        let (restored, safety) = restore_backup(
+            &args.state,
+            password,
+            input,
+            backup_password,
+            *replace,
+            *allow_rollback,
+        )?;
+        println!("restored=true");
+        println!("installation_id={}", restored.state.installation_id);
+        println!("generation={}", restored.state.generation);
+        println!("device_id={}", restored.state.device_id);
+        if let Some(safety) = safety {
+            println!("pre_restore_backup={}", safety.display());
+        }
+        return Ok(());
+    }
 
     if let Command::Init {
         account_uuid,
@@ -1029,6 +2128,9 @@ async fn main() -> anyhow::Result<()> {
             provider,
             state: ClientState {
                 version: STATE_VERSION,
+                installation_id: String::new(),
+                generation: 0,
+                rollback_key: String::new(),
                 server,
                 account_uuid: account_uuid.clone(),
                 account_id: field(&login, "account_id")?,
@@ -1041,7 +2143,12 @@ async fn main() -> anyhow::Result<()> {
                 storage: BTreeMap::new(),
                 cursor: 0,
                 conversations: BTreeMap::new(),
+                conversation_names: BTreeMap::new(),
+                contact_aliases: BTreeMap::new(),
+                unread_counts: BTreeMap::new(),
+                message_history: BTreeMap::new(),
                 seen_event_ids: BTreeSet::new(),
+                notified_removal_requests: BTreeSet::new(),
                 pending_key_packages: Vec::new(),
                 pending_messages: Vec::new(),
                 pending_commits: Vec::new(),
@@ -1069,15 +2176,150 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    if let Command::State {
+        command: StateCommand::Backup {
+            output,
+            backup_password,
+        },
+    } = &args.command
+    {
+        create_backup(&args.state, password, output, backup_password, &mut local)?;
+        println!("backup={}", output.display());
+        println!("generation={}", local.state.generation);
+        return Ok(());
+    }
+
+    if let Command::State {
+        command: StateCommand::Reencrypt { new_password },
+    } = &args.command
+    {
+        let safety = reencrypt_state(&args.state, password, new_password, &mut local)?;
+        println!("reencrypted=true");
+        println!("generation={}", local.state.generation);
+        println!("pre_reencrypt_backup={}", safety.display());
+        return Ok(());
+    }
+
+    match &args.command {
+        Command::Conversations => {
+            print_conversations(&local.state);
+            return Ok(());
+        }
+        Command::History {
+            conversation,
+            limit,
+        } => {
+            ensure!(
+                (1..=1000).contains(limit),
+                "limit must be between 1 and 1000"
+            );
+            ensure!(
+                conversation_exists_locally(&local.state, conversation),
+                "unknown local conversation"
+            );
+            print_history(&local.state, conversation, *limit);
+            if local.state.unread_counts.remove(conversation).is_some() {
+                save(&args.state, password, &mut local)?;
+            }
+            return Ok(());
+        }
+        Command::Contacts => {
+            for (account_id, alias) in &local.state.contact_aliases {
+                println!("{alias} account_id={account_id}");
+            }
+            return Ok(());
+        }
+        Command::SetAlias { account_id, alias } => {
+            Uuid::parse_str(account_id).context("invalid account_id")?;
+            let alias = validate_local_label(alias, "alias", 64)?;
+            local
+                .state
+                .contact_aliases
+                .insert(account_id.clone(), alias);
+            save(&args.state, password, &mut local)?;
+            println!("alias_set={account_id}");
+            return Ok(());
+        }
+        Command::RemoveAlias { account_id } => {
+            Uuid::parse_str(account_id).context("invalid account_id")?;
+            ensure!(
+                local.state.contact_aliases.remove(account_id).is_some(),
+                "contact alias does not exist"
+            );
+            save(&args.state, password, &mut local)?;
+            println!("alias_removed={account_id}");
+            return Ok(());
+        }
+        Command::SetConversationName { conversation, name } => {
+            Uuid::parse_str(conversation).context("invalid conversation id")?;
+            ensure!(
+                conversation_exists_locally(&local.state, conversation),
+                "unknown local conversation"
+            );
+            let name = validate_local_label(name, "conversation name", 128)?;
+            local
+                .state
+                .conversation_names
+                .insert(conversation.clone(), name);
+            save(&args.state, password, &mut local)?;
+            println!("conversation_named={conversation}");
+            return Ok(());
+        }
+        Command::ClearConversationName { conversation } => {
+            ensure!(
+                local
+                    .state
+                    .conversation_names
+                    .remove(conversation)
+                    .is_some(),
+                "conversation name does not exist"
+            );
+            save(&args.state, password, &mut local)?;
+            println!("conversation_name_cleared={conversation}");
+            return Ok(());
+        }
+        Command::MarkRead { conversation } => {
+            ensure!(
+                conversation_exists_locally(&local.state, conversation),
+                "unknown local conversation"
+            );
+            if local.state.unread_counts.remove(conversation).is_some() {
+                save(&args.state, password, &mut local)?;
+            }
+            println!("unread=0");
+            return Ok(());
+        }
+        _ => {}
+    }
+
     if matches!(args.command, Command::Login) {
         fresh_login(&http, &mut local).await?;
         save(&args.state, password, &mut local)?;
+        let maintenance =
+            maintain_key_package_inventory(&http, &mut local, &args.state, password).await?;
         println!("login refreshed for device {}", local.state.device_id);
+        print_key_package_maintenance(&maintenance);
         return Ok(());
     }
 
     refresh_or_login(&http, &mut local).await?;
     save(&args.state, password, &mut local)?;
+    let key_package_maintenance = if matches!(args.command, Command::Publish { .. }) {
+        None
+    } else {
+        let maintenance =
+            maintain_key_package_inventory(&http, &mut local, &args.state, password).await?;
+        if maintenance.published > 0 || maintenance.pruned_local > 0 {
+            println!(
+                "automatic KeyPackage maintenance: published={} pruned_local={} available={} usable={}",
+                maintenance.published,
+                maintenance.pruned_local,
+                maintenance.available,
+                maintenance.usable
+            );
+        }
+        Some(maintenance)
+    };
 
     match args.command {
         Command::Publish { count } => {
@@ -1086,6 +2328,13 @@ async fn main() -> anyhow::Result<()> {
             let published = flush_key_packages(&http, &mut local).await?;
             save(&args.state, password, &mut local)?;
             println!("published_key_packages={published}");
+        }
+        Command::KeyPackages => {
+            print_key_package_maintenance(
+                key_package_maintenance
+                    .as_ref()
+                    .expect("inventory command runs automatic maintenance"),
+            );
         }
         Command::Devices => {
             let devices = request(
@@ -1097,6 +2346,22 @@ async fn main() -> anyhow::Result<()> {
             )
             .await?;
             println!("{}", serde_json::to_string_pretty(&devices)?);
+        }
+        Command::RevokeDevice { device_id } => {
+            request(
+                &http,
+                Method::DELETE,
+                format!("{}/v1/devices/{device_id}", local.state.server),
+                Some(&local.state.access_token),
+                None,
+            )
+            .await?;
+            println!("revoked_device={device_id}");
+            if device_id == local.state.device_id {
+                println!(
+                    "this local state now belongs to a revoked device and cannot log in again"
+                );
+            }
         }
         Command::Create { kind } => {
             let response = request(
@@ -1207,8 +2472,95 @@ async fn main() -> anyhow::Result<()> {
             save(&args.state, password, &mut local)?;
             println!("commits_sent={sent}");
         }
+        Command::Members { conversation } => {
+            let members = fetch_members(&http, &local, &conversation).await?;
+            println!("{}", serde_json::to_string_pretty(&members)?);
+        }
+        Command::RemoveDevice {
+            conversation,
+            device_id,
+        } => {
+            synchronize_and_print(&http, &mut local, &args.state, password, None).await?;
+            queue_remove_commit(
+                &http,
+                &mut local,
+                &args.state,
+                password,
+                &conversation,
+                &[device_id],
+            )
+            .await?;
+            let sent = flush_commits(&http, &mut local).await?;
+            save(&args.state, password, &mut local)?;
+            println!("remove_commits_sent={sent}");
+        }
+        Command::RemoveAccount {
+            conversation,
+            account_id,
+        } => {
+            synchronize_and_print(&http, &mut local, &args.state, password, None).await?;
+            let members = fetch_members(&http, &local, &conversation).await?;
+            let targets: Vec<String> = members
+                .iter()
+                .filter(|member| member["account_id"].as_str() == Some(&account_id))
+                .map(|member| field(member, "device_id"))
+                .collect::<anyhow::Result<_>>()?;
+            queue_remove_commit(
+                &http,
+                &mut local,
+                &args.state,
+                password,
+                &conversation,
+                &targets,
+            )
+            .await?;
+            let sent = flush_commits(&http, &mut local).await?;
+            save(&args.state, password, &mut local)?;
+            println!(
+                "removed_devices={} remove_commits_sent={sent}",
+                targets.len()
+            );
+        }
+        Command::RemovalRequests => {
+            let removals = fetch_removal_requests(&http, &local).await?;
+            println!("{}", serde_json::to_string_pretty(&removals)?);
+        }
+        Command::RemoveRevoked => {
+            synchronize_and_print(&http, &mut local, &args.state, password, None).await?;
+            let removals = fetch_removal_requests(&http, &local).await?;
+            let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for removal in removals {
+                grouped
+                    .entry(field(&removal, "conversation_id")?)
+                    .or_default()
+                    .push(field(&removal, "target_device_id")?);
+            }
+            let mut removed = 0;
+            for (conversation_id, targets) in grouped {
+                queue_remove_commit(
+                    &http,
+                    &mut local,
+                    &args.state,
+                    password,
+                    &conversation_id,
+                    &targets,
+                )
+                .await?;
+                removed += targets.len();
+                flush_commits(&http, &mut local).await?;
+                save(&args.state, password, &mut local)?;
+            }
+            println!("removed_revoked_devices={removed}");
+        }
         Command::Send { conversation, text } => {
-            let received = do_sync(&http, &mut local, &args.state, password).await?;
+            let received = do_sync(
+                &http,
+                &mut local,
+                &args.state,
+                password,
+                Some(&conversation),
+            )
+            .await?;
             for message in received {
                 println!("{message}");
             }
@@ -1221,7 +2573,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Sync => {
             let (_, commits, sent) = flush_all(&http, &mut local).await?;
             save(&args.state, password, &mut local)?;
-            let messages = do_sync(&http, &mut local, &args.state, password).await?;
+            let messages = do_sync(&http, &mut local, &args.state, password, None).await?;
             for message in &messages {
                 println!("{message}");
             }
@@ -1249,7 +2601,19 @@ async fn main() -> anyhow::Result<()> {
             )
             .await?;
         }
-        Command::AccountCreate | Command::Init { .. } | Command::Status | Command::Login => {
+        Command::AccountCreate
+        | Command::Init { .. }
+        | Command::Status
+        | Command::Login
+        | Command::Conversations
+        | Command::History { .. }
+        | Command::Contacts
+        | Command::SetAlias { .. }
+        | Command::RemoveAlias { .. }
+        | Command::SetConversationName { .. }
+        | Command::ClearConversationName { .. }
+        | Command::MarkRead { .. }
+        | Command::State { .. } => {
             unreachable!()
         }
     }
@@ -1272,10 +2636,13 @@ mod tests {
             provider,
             state: ClientState {
                 version: STATE_VERSION,
+                installation_id: String::new(),
+                generation: 0,
+                rollback_key: String::new(),
                 server: "http://localhost".into(),
-                account_uuid: "account-secret".into(),
-                account_id: "account-id".into(),
-                device_id: "device-id".into(),
+                account_uuid: "11111111-1111-4111-8111-111111111111".into(),
+                account_id: "22222222-2222-4222-8222-222222222222".into(),
+                device_id: "33333333-3333-4333-8333-333333333333".into(),
                 device_name: "device".into(),
                 auth_signing_key: STANDARD.encode([7_u8; 32]),
                 access_token: "access-secret".into(),
@@ -1284,7 +2651,12 @@ mod tests {
                 storage: BTreeMap::new(),
                 cursor: 9,
                 conversations: BTreeMap::new(),
+                conversation_names: BTreeMap::new(),
+                contact_aliases: BTreeMap::new(),
+                unread_counts: BTreeMap::new(),
+                message_history: BTreeMap::new(),
                 seen_event_ids: BTreeSet::new(),
+                notified_removal_requests: BTreeSet::new(),
                 pending_key_packages: vec![],
                 pending_messages: vec![],
                 pending_commits: vec![],
@@ -1302,13 +2674,17 @@ mod tests {
             client_message_id: "message".into(),
             epoch: 3,
             blob: "ciphertext".into(),
+            text: "queued text".into(),
         });
         save(&path, "long test password", &mut local).unwrap();
         let bytes = fs::read(&path).unwrap();
-        assert!(!bytes.windows(14).any(|value| value == b"account-secret"));
+        assert!(!bytes.windows(13).any(|value| value == b"access-secret"));
         assert!(load(&path, "wrong").is_err());
         let loaded = load(&path, "long test password").unwrap();
-        assert_eq!(loaded.state.device_id, "device-id");
+        assert_eq!(
+            loaded.state.device_id,
+            "33333333-3333-4333-8333-333333333333"
+        );
         assert_eq!(loaded.state.cursor, 9);
         assert_eq!(loaded.state.pending_messages.len(), 1);
         #[cfg(unix)]
@@ -1319,7 +2695,8 @@ mod tests {
                 0o600
             );
         }
-        fs::remove_file(path).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(rollback_guard_path(&path)).unwrap();
     }
 
     #[cfg(unix)]
@@ -1354,5 +2731,253 @@ mod tests {
         assert_eq!(increase_backoff(1), 2);
         assert_eq!(increase_backoff(16), 30);
         assert_eq!(increase_backoff(30), 30);
+    }
+
+    #[test]
+    fn local_history_aliases_names_unread_and_retention_are_persisted() {
+        let path = temporary_state();
+        let conversation_id = "44444444-4444-4444-8444-444444444444";
+        let sender_account_id = "55555555-5555-4555-8555-555555555555";
+        let sender_device_id = "66666666-6666-4666-8666-666666666666";
+        let mut local = test_client();
+        local.state.conversations.insert(
+            conversation_id.into(),
+            LocalConversation {
+                kind: "direct".into(),
+            },
+        );
+        local
+            .state
+            .conversation_names
+            .insert(conversation_id.into(), "Project room".into());
+        local
+            .state
+            .contact_aliases
+            .insert(sender_account_id.into(), "Bob".into());
+        local.state.unread_counts.insert(conversation_id.into(), 2);
+        let message = LocalMessage {
+            id: "event-1".into(),
+            event_id: Some("event-1".into()),
+            server_seq: Some(10),
+            sender_account_id: Some(sender_account_id.into()),
+            sender_device_id: sender_device_id.into(),
+            sender_device_name: Some("Bob laptop".into()),
+            sent_by_me: false,
+            text: "hello".into(),
+            created_at: 1_700_000_000,
+            delivery_state: "received".into(),
+        };
+        append_history(&mut local.state, conversation_id, message.clone());
+        append_history(&mut local.state, conversation_id, message);
+        assert_eq!(local.state.message_history[conversation_id].len(), 1);
+        assert!(
+            format_history_message(
+                &local.state,
+                conversation_id,
+                &local.state.message_history[conversation_id][0]
+            )
+            .contains("Bob: hello")
+        );
+
+        save(&path, "state password", &mut local).unwrap();
+        let loaded = load(&path, "state password").unwrap();
+        assert_eq!(
+            loaded.state.conversation_names[conversation_id],
+            "Project room"
+        );
+        assert_eq!(loaded.state.contact_aliases[sender_account_id], "Bob");
+        assert_eq!(loaded.state.unread_counts[conversation_id], 2);
+        assert_eq!(loaded.state.message_history[conversation_id].len(), 1);
+
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(rollback_guard_path(&path)).unwrap();
+    }
+
+    #[test]
+    fn local_history_is_bounded_per_conversation() {
+        let conversation_id = "44444444-4444-4444-8444-444444444444";
+        let mut local = test_client();
+        for index in 0..=MAX_HISTORY_PER_CONVERSATION {
+            append_history(
+                &mut local.state,
+                conversation_id,
+                LocalMessage {
+                    id: format!("event-{index}"),
+                    event_id: None,
+                    server_seq: None,
+                    sender_account_id: None,
+                    sender_device_id: "66666666-6666-4666-8666-666666666666".into(),
+                    sender_device_name: None,
+                    sent_by_me: false,
+                    text: index.to_string(),
+                    created_at: index as i64,
+                    delivery_state: "received".into(),
+                },
+            );
+        }
+        let history = &local.state.message_history[conversation_id];
+        assert_eq!(history.len(), MAX_HISTORY_PER_CONVERSATION);
+        assert_eq!(history.first().unwrap().id, "event-1");
+        assert_eq!(history.last().unwrap().id, "event-10000");
+    }
+
+    #[tokio::test]
+    async fn expired_pending_key_packages_and_private_keys_are_pruned() {
+        let path = temporary_state();
+        let mut local = test_client();
+        queue_key_packages(&mut local, &path, "state password", 1)
+            .await
+            .unwrap();
+        let stored_before = local.provider.storage().values.read().unwrap().len();
+        local.state.pending_key_packages[0].expires_at = 0;
+        assert_eq!(prune_expired_pending_key_packages(&mut local).unwrap(), 1);
+        assert!(local.state.pending_key_packages.is_empty());
+        let stored_after = local.provider.storage().values.read().unwrap().len();
+        // OpenMLS stores the KeyPackage and both private keys in one bundle.
+        assert_eq!(stored_before - stored_after, 1);
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(rollback_guard_path(&path)).unwrap();
+    }
+
+    #[test]
+    fn backup_restore_verify_and_reencrypt_round_trip() {
+        let path = temporary_state();
+        let backup = temporary_state().with_extension("backup");
+        let restored_path = temporary_state();
+        let mut local = test_client();
+        save(&path, "state password", &mut local).unwrap();
+        create_backup(
+            &path,
+            "state password",
+            &backup,
+            "independent backup password",
+            &mut local,
+        )
+        .unwrap();
+        assert!(verify_backup(&backup, "wrong password").is_err());
+        let verified = verify_backup(&backup, "independent backup password").unwrap();
+        assert_eq!(verified.state.generation, local.state.generation);
+        save(&path, "state password", &mut local).unwrap();
+        assert!(
+            restore_backup(
+                &path,
+                "state password",
+                &backup,
+                "independent backup password",
+                true,
+                false,
+            )
+            .is_err()
+        );
+        let (_, rollback_safety) = restore_backup(
+            &path,
+            "state password",
+            &backup,
+            "independent backup password",
+            true,
+            true,
+        )
+        .unwrap();
+        let rollback_safety = rollback_safety.unwrap();
+
+        let (restored, safety) = restore_backup(
+            &restored_path,
+            "restored state password",
+            &backup,
+            "independent backup password",
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(safety.is_none());
+        assert_eq!(restored.state.device_id, local.state.device_id);
+        let mut restored = restored;
+        let reencrypt_safety = reencrypt_state(
+            &restored_path,
+            "restored state password",
+            "new state password",
+            &mut restored,
+        )
+        .unwrap();
+        assert!(load(&restored_path, "restored state password").is_err());
+        assert!(load(&restored_path, "new state password").is_ok());
+
+        for file in [
+            path.clone(),
+            rollback_guard_path(&path),
+            backup,
+            restored_path.clone(),
+            rollback_guard_path(&restored_path),
+            reencrypt_safety,
+            rollback_safety,
+        ] {
+            fs::remove_file(file).unwrap();
+        }
+    }
+
+    #[test]
+    fn stale_state_copy_is_rejected_by_rollback_guard() {
+        let path = temporary_state();
+        let mut local = test_client();
+        save(&path, "state password", &mut local).unwrap();
+        let stale = fs::read(&path).unwrap();
+        save(&path, "state password", &mut local).unwrap();
+        fs::write(&path, stale).unwrap();
+        let error = match load(&path, "state password") {
+            Ok(_) => panic!("stale state unexpectedly loaded"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("rollback detected"));
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(rollback_guard_path(&path)).unwrap();
+    }
+
+    #[test]
+    fn same_generation_replacement_and_missing_guard_are_rejected() {
+        let path = temporary_state();
+        let mut local = test_client();
+        save(&path, "state password", &mut local).unwrap();
+
+        local.state.cursor += 1;
+        write_encrypted(&path, "state password", &local.state).unwrap();
+        let error = match load(&path, "state password") {
+            Ok(_) => panic!("replaced state unexpectedly loaded"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("state file was replaced"));
+
+        save(&path, "state password", &mut local).unwrap();
+        fs::remove_file(rollback_guard_path(&path)).unwrap();
+        let error = match load(&path, "state password") {
+            Ok(_) => panic!("unguarded state unexpectedly loaded"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("rollback guard is missing"));
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn v1_state_is_migrated_and_corruption_is_rejected() {
+        let path = temporary_state();
+        let corrupt = temporary_state().with_extension("backup");
+        let mut local = test_client();
+        capture_storage(&mut local).unwrap();
+        local.state.version = 1;
+        local.state.installation_id.clear();
+        local.state.rollback_key.clear();
+        write_encrypted(&path, "state password", &local.state).unwrap();
+        let migrated = load(&path, "state password").unwrap();
+        assert_eq!(migrated.state.version, STATE_VERSION);
+        assert_eq!(migrated.state.generation, 1);
+        assert!(!migrated.state.installation_id.is_empty());
+
+        let mut bytes = fs::read(&path).unwrap();
+        let last = bytes.last_mut().unwrap();
+        *last ^= 0x80;
+        write_atomic(&corrupt, &bytes).unwrap();
+        assert!(verify_backup(&corrupt, "state password").is_err());
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(rollback_guard_path(&path)).unwrap();
+        fs::remove_file(corrupt).unwrap();
     }
 }

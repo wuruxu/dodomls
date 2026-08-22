@@ -1,12 +1,14 @@
 use anyhow::Context;
 use axum::{
     Json, Router,
+    body::Body,
     extract::{
-        Path, Query, State, WebSocketUpgrade,
+        ConnectInfo, Path, Query, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
-    http::{HeaderMap, StatusCode},
-    response::Html,
+    http::{HeaderMap, Request, StatusCode, header},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Response},
     routing::{delete, get, post},
 };
 use base64::{
@@ -24,7 +26,14 @@ use qrcode::{QrCode, render::svg};
 use rand::{RngCore, rngs::OsRng};
 use sha2::{Digest, Sha256};
 use sqlx::{Row, SqlitePool};
-use std::{collections::HashSet, net::SocketAddr, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    net::{IpAddr, SocketAddr},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicI64, AtomicU64, Ordering},
+    },
+};
 use tls_codec::{Deserialize as _, TlsDeserialize, TlsSize, VLBytes};
 use tokio::sync::broadcast;
 use tower_http::{limit::RequestBodyLimitLayer, trace::TraceLayer};
@@ -41,6 +50,18 @@ struct Config {
     database_url: String,
     #[arg(long, env = "ACCOUNT_PEPPER")]
     account_pepper: String,
+    #[arg(long, env = "MAINTENANCE_INTERVAL_SECONDS", default_value_t = 300)]
+    maintenance_interval_seconds: u64,
+    #[arg(long, env = "MESSAGE_RETENTION_DAYS", default_value_t = 30)]
+    message_retention_days: i64,
+    #[arg(long, env = "WELCOME_RETENTION_DAYS", default_value_t = 1)]
+    welcome_retention_days: i64,
+    #[arg(long, env = "IP_RATE_LIMIT_PER_MINUTE", default_value_t = 300)]
+    ip_rate_limit_per_minute: u64,
+    #[arg(long, env = "ACCOUNT_RATE_LIMIT_PER_MINUTE", default_value_t = 600)]
+    account_rate_limit_per_minute: u64,
+    #[arg(long, env = "TRUSTED_PROXY_IPS", value_delimiter = ',')]
+    trusted_proxy_ips: Vec<IpAddr>,
 }
 
 #[derive(Clone)]
@@ -49,6 +70,97 @@ struct AppState {
     account_pepper: Arc<[u8]>,
     notifications: broadcast::Sender<i64>,
     mls_provider: Arc<OpenMlsRustCrypto>,
+    rate_limiter: Arc<RateLimiter>,
+    metrics: Arc<Metrics>,
+    account_rate_limit_per_minute: u64,
+    trusted_proxy_ips: Arc<HashSet<IpAddr>>,
+}
+
+#[derive(Default)]
+struct RateLimiter {
+    entries: Mutex<HashMap<String, RateWindow>>,
+}
+
+#[derive(Clone, Copy)]
+struct RateWindow {
+    started_at: i64,
+    count: u64,
+    window_seconds: i64,
+}
+
+impl RateLimiter {
+    fn check(&self, key: String, limit: u64, window_seconds: i64) -> bool {
+        if limit == 0 {
+            return true;
+        }
+        let timestamp = now();
+        let mut entries = self.entries.lock().expect("rate limiter lock poisoned");
+        if entries.len() > 10_000 {
+            entries.retain(|_, value| {
+                timestamp - value.started_at < value.window_seconds.saturating_mul(2)
+            });
+        }
+        let entry = entries.entry(key).or_insert(RateWindow {
+            started_at: timestamp,
+            count: 0,
+            window_seconds,
+        });
+        if timestamp - entry.started_at >= window_seconds {
+            *entry = RateWindow {
+                started_at: timestamp,
+                count: 0,
+                window_seconds,
+            };
+        }
+        if entry.count >= limit {
+            return false;
+        }
+        entry.count += 1;
+        true
+    }
+}
+
+#[derive(Default)]
+struct Metrics {
+    requests_total: AtomicU64,
+    responses_2xx: AtomicU64,
+    responses_4xx: AtomicU64,
+    responses_5xx: AtomicU64,
+    requests_in_flight: AtomicI64,
+    rate_limited_total: AtomicU64,
+    maintenance_runs_total: AtomicU64,
+    maintenance_failures_total: AtomicU64,
+    maintenance_rows_total: AtomicU64,
+    last_maintenance_timestamp: AtomicI64,
+    wal_busy: AtomicI64,
+    wal_log_pages: AtomicI64,
+    wal_checkpointed_pages: AtomicI64,
+}
+
+#[derive(Default, Debug)]
+struct CleanupReport {
+    expired_key_packages: u64,
+    expired_challenges: u64,
+    expired_sessions: u64,
+    consumed_welcomes: u64,
+    application_events: u64,
+    acknowledged_commits: u64,
+    stale_intents: u64,
+    wal_busy: i64,
+    wal_log_pages: i64,
+    wal_checkpointed_pages: i64,
+}
+
+impl CleanupReport {
+    fn total(&self) -> u64 {
+        self.expired_key_packages
+            + self.expired_challenges
+            + self.expired_sessions
+            + self.consumed_welcomes
+            + self.application_events
+            + self.acknowledged_commits
+            + self.stale_intents
+    }
 }
 
 #[tokio::main]
@@ -70,16 +182,71 @@ async fn main() -> anyhow::Result<()> {
         account_pepper: config.account_pepper.into_bytes().into(),
         notifications,
         mls_provider: Arc::new(OpenMlsRustCrypto::default()),
+        rate_limiter: Arc::default(),
+        metrics: Arc::default(),
+        account_rate_limit_per_minute: config.account_rate_limit_per_minute,
+        trusted_proxy_ips: Arc::new(config.trusted_proxy_ips.into_iter().collect()),
     };
+    let cleanup_pool = state.pool.clone();
+    let cleanup_metrics = state.metrics.clone();
+    let cleanup_interval =
+        std::time::Duration::from_secs(config.maintenance_interval_seconds.max(1));
+    let retention = RetentionPolicy {
+        message_seconds: config.message_retention_days.max(1) * 86_400,
+        welcome_seconds: config.welcome_retention_days.max(0) * 86_400,
+    };
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(cleanup_interval);
+        loop {
+            interval.tick().await;
+            cleanup_metrics
+                .maintenance_runs_total
+                .fetch_add(1, Ordering::Relaxed);
+            match run_maintenance(&cleanup_pool, retention).await {
+                Ok(report) => {
+                    cleanup_metrics
+                        .maintenance_rows_total
+                        .fetch_add(report.total(), Ordering::Relaxed);
+                    cleanup_metrics
+                        .last_maintenance_timestamp
+                        .store(now(), Ordering::Relaxed);
+                    cleanup_metrics
+                        .wal_busy
+                        .store(report.wal_busy, Ordering::Relaxed);
+                    cleanup_metrics
+                        .wal_log_pages
+                        .store(report.wal_log_pages, Ordering::Relaxed);
+                    cleanup_metrics
+                        .wal_checkpointed_pages
+                        .store(report.wal_checkpointed_pages, Ordering::Relaxed);
+                    tracing::info!(?report, "database maintenance completed");
+                }
+                Err(error) => {
+                    cleanup_metrics
+                        .maintenance_failures_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    tracing::error!(%error, "database maintenance failed");
+                }
+            }
+        }
+    });
     let listener = tokio::net::TcpListener::bind(config.bind).await?;
     tracing::info!(address = %config.bind, "server listening");
-    axum::serve(listener, router(state)).await.context("serve")
+    axum::serve(
+        listener,
+        router(state, config.ip_rate_limit_per_minute)
+            .into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .context("serve")
 }
 
-fn router(state: AppState) -> Router {
+fn router(state: AppState, ip_rate_limit_per_minute: u64) -> Router {
     Router::new()
         .route("/", get(|| async { Html(include_str!("account.html")) }))
         .route("/healthz", get(|| async { StatusCode::NO_CONTENT }))
+        .route("/metrics", get(metrics))
         .route("/v1/accounts", post(create_account))
         .route("/v1/auth/uuid/challenge", post(create_challenge))
         .route("/v1/auth/uuid/complete", post(complete_login))
@@ -87,9 +254,11 @@ fn router(state: AppState) -> Router {
         .route("/v1/devices", get(list_devices))
         .route("/v1/devices/{device_id}", delete(revoke_device))
         .route("/v1/key-packages/batch", post(upload_key_packages))
+        .route("/v1/key-packages/inventory", get(key_package_inventory))
         .route("/v1/key-packages/claim", post(claim_key_packages))
         .route("/v1/conversations", post(create_conversation))
         .route("/v1/conversations/{id}/state", get(conversation_state))
+        .route("/v1/conversations/{id}/members", get(list_members))
         .route(
             "/v1/conversations/{id}/membership-intents",
             post(create_intent),
@@ -100,10 +269,98 @@ fn router(state: AppState) -> Router {
         .route("/v1/welcomes/{id}/ack", post(ack_welcome))
         .route("/v1/events", get(list_events))
         .route("/v1/events/ack", post(ack_events))
+        .route(
+            "/v1/membership-removal-requests",
+            get(list_membership_removal_requests),
+        )
         .route("/v1/realtime", get(realtime))
         .layer(RequestBodyLimitLayer::new(384 * 1024))
         .layer(TraceLayer::new_for_http())
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            move |state, request, next| {
+                request_middleware(state, request, next, ip_rate_limit_per_minute)
+            },
+        ))
         .with_state(state)
+}
+
+async fn shutdown_signal() {
+    if let Err(error) = tokio::signal::ctrl_c().await {
+        tracing::error!(%error, "failed to install shutdown signal");
+    }
+}
+
+async fn request_middleware(
+    State(state): State<AppState>,
+    request: Request<Body>,
+    next: Next,
+    ip_limit: u64,
+) -> Response {
+    state.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
+    state
+        .metrics
+        .requests_in_flight
+        .fetch_add(1, Ordering::Relaxed);
+    let peer_ip = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|value| value.0.ip())
+        .unwrap_or(IpAddr::from([0, 0, 0, 0]));
+    let ip = if state.trusted_proxy_ips.contains(&peer_ip) {
+        request
+            .headers()
+            .get("x-forwarded-for")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(',').next())
+            .and_then(|value| value.trim().parse().ok())
+            .unwrap_or(peer_ip)
+    } else {
+        peer_ip
+    };
+    let path = request.uri().path();
+    let (bucket, limit, seconds) = if matches!(path, "/healthz" | "/metrics") {
+        ("operations", 0, 60)
+    } else if path == "/v1/accounts" {
+        ("account-create", 5_u64.min(ip_limit), 3600)
+    } else if path.starts_with("/v1/auth/") || path == "/v1/session/refresh" {
+        ("auth", 30_u64.min(ip_limit), 60)
+    } else {
+        ("api", ip_limit, 60)
+    };
+    if !state
+        .rate_limiter
+        .check(format!("ip:{ip}:{bucket}"), limit, seconds)
+    {
+        state
+            .metrics
+            .rate_limited_total
+            .fetch_add(1, Ordering::Relaxed);
+        state.metrics.responses_4xx.fetch_add(1, Ordering::Relaxed);
+        state
+            .metrics
+            .requests_in_flight
+            .fetch_sub(1, Ordering::Relaxed);
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, seconds.to_string())],
+            Json(serde_json::json!({"code":"RATE_LIMITED","message":"rate limited"})),
+        )
+            .into_response();
+    }
+    let response = next.run(request).await;
+    if response.status().is_success() {
+        state.metrics.responses_2xx.fetch_add(1, Ordering::Relaxed);
+    } else if response.status().is_client_error() {
+        state.metrics.responses_4xx.fetch_add(1, Ordering::Relaxed);
+    } else if response.status().is_server_error() {
+        state.metrics.responses_5xx.fetch_add(1, Ordering::Relaxed);
+    }
+    state
+        .metrics
+        .requests_in_flight
+        .fetch_sub(1, Ordering::Relaxed);
+    response
 }
 
 fn now() -> i64 {
@@ -275,10 +532,22 @@ async fn authenticate(state: &AppState, headers: &HeaderMap) -> AppResult<Authen
     let hash = sha256(token.as_bytes());
     let row = sqlx::query("SELECT d.account_id, d.id AS device_id FROM sessions s JOIN devices d ON d.id=s.device_id WHERE s.access_token_hash=? AND s.revoked_at IS NULL AND s.access_expires_at>=? AND d.status='active'")
         .bind(hash.as_slice()).bind(now()).fetch_optional(&state.pool).await.map_err(internal)?.ok_or(AppError::Unauthorized)?;
-    Ok(AuthenticatedDevice {
+    let auth = AuthenticatedDevice {
         account_id: row.get("account_id"),
         device_id: row.get("device_id"),
-    })
+    };
+    if !state.rate_limiter.check(
+        format!("account:{}", auth.account_id),
+        state.account_rate_limit_per_minute,
+        60,
+    ) {
+        state
+            .metrics
+            .rate_limited_total
+            .fetch_add(1, Ordering::Relaxed);
+        return Err(AppError::RateLimited);
+    }
+    Ok(auth)
 }
 
 async fn create_account(State(state): State<AppState>) -> AppResult<Json<CreateAccountResponse>> {
@@ -471,18 +740,251 @@ async fn revoke_device(
     Path(device_id): Path<String>,
 ) -> AppResult<StatusCode> {
     let auth = authenticate(&state, &headers).await?;
+    let mut tx = state.pool.begin().await.map_err(internal)?;
     let result = sqlx::query("UPDATE devices SET status='revoked', revoked_at=? WHERE id=? AND account_id=? AND status='active'")
-        .bind(now()).bind(&device_id).bind(&auth.account_id).execute(&state.pool).await.map_err(internal)?;
+        .bind(now()).bind(&device_id).bind(&auth.account_id).execute(&mut *tx).await.map_err(internal)?;
     if result.rows_affected() == 0 {
         return Err(AppError::NotFound);
     }
     sqlx::query("UPDATE sessions SET revoked_at=? WHERE device_id=? AND revoked_at IS NULL")
         .bind(now())
-        .bind(device_id)
-        .execute(&state.pool)
+        .bind(&device_id)
+        .execute(&mut *tx)
         .await
         .map_err(internal)?;
+    let conversations: Vec<String> = sqlx::query_scalar("SELECT conversation_id FROM conversation_device_intervals WHERE device_id=? AND left_seq IS NULL")
+        .bind(&device_id).fetch_all(&mut *tx).await.map_err(internal)?;
+    for conversation_id in conversations {
+        sqlx::query("INSERT OR IGNORE INTO membership_removal_requests(id,conversation_id,target_device_id,reason,state,created_at) VALUES (?,?,?,'device_revoked','pending',?)")
+            .bind(Uuid::new_v4().to_string()).bind(conversation_id).bind(&device_id).bind(now())
+            .execute(&mut *tx).await.map_err(internal)?;
+    }
+    tx.commit().await.map_err(internal)?;
+    let _ = state.notifications.send(0);
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn cleanup_expired_key_packages(pool: &SqlitePool) -> Result<u64, sqlx::Error> {
+    let timestamp = now();
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "UPDATE membership_intents SET state='expired' WHERE state='pending' AND expires_at<?",
+    )
+    .bind(timestamp)
+    .execute(&mut *tx)
+    .await?;
+    let deleted = sqlx::query(
+        "DELETE FROM key_packages WHERE (expires_at<=? AND (state<>'claimed' OR intent_id IS NULL)) OR (state='claimed' AND intent_id IN (SELECT id FROM membership_intents WHERE state IN ('expired','cancelled')))",
+    )
+    .bind(timestamp)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    tx.commit().await?;
+    Ok(deleted)
+}
+
+#[derive(Clone, Copy)]
+struct RetentionPolicy {
+    message_seconds: i64,
+    welcome_seconds: i64,
+}
+
+async fn run_maintenance(
+    pool: &SqlitePool,
+    policy: RetentionPolicy,
+) -> Result<CleanupReport, sqlx::Error> {
+    let timestamp = now();
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "UPDATE membership_intents SET state='expired' WHERE state='pending' AND expires_at<?",
+    )
+    .bind(timestamp)
+    .execute(&mut *tx)
+    .await?;
+    let expired_key_packages = sqlx::query(
+        "DELETE FROM key_packages WHERE (expires_at<=? AND (state<>'claimed' OR intent_id IS NULL)) OR (state='claimed' AND intent_id IN (SELECT id FROM membership_intents WHERE state IN ('expired','cancelled')))",
+    )
+    .bind(timestamp)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    let expired_challenges = sqlx::query("DELETE FROM auth_challenges WHERE expires_at<?")
+        .bind(timestamp)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    let expired_sessions = sqlx::query(
+        "DELETE FROM sessions WHERE refresh_expires_at<? OR (revoked_at IS NOT NULL AND revoked_at<?)",
+    )
+    .bind(timestamp - 7 * 86_400)
+    .bind(timestamp - 7 * 86_400)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    let consumed_welcomes =
+        sqlx::query("DELETE FROM welcomes WHERE consumed_at IS NOT NULL AND consumed_at<?")
+            .bind(timestamp - policy.welcome_seconds)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+    let application_events =
+        sqlx::query("DELETE FROM events WHERE kind='application' AND created_at<?")
+            .bind(timestamp - policy.message_seconds)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+    let acknowledged_commits = sqlx::query(
+        "DELETE FROM events AS e WHERE e.kind='commit' AND e.created_at<? AND NOT EXISTS (SELECT 1 FROM welcomes w WHERE w.event_id=e.event_id) AND NOT EXISTS (SELECT 1 FROM conversation_device_intervals i JOIN devices d ON d.id=i.device_id LEFT JOIN device_global_cursors c ON c.device_id=i.device_id WHERE i.conversation_id=e.conversation_id AND d.status='active' AND i.joined_seq<=e.group_seq AND (i.left_seq IS NULL OR i.left_seq>=e.group_seq) AND COALESCE(c.server_seq,0)<e.server_seq)",
+    )
+    .bind(timestamp - policy.message_seconds)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    let stale_intents = sqlx::query(
+        "DELETE FROM membership_intents WHERE state IN ('expired','cancelled','committed') AND expires_at<? AND NOT EXISTS (SELECT 1 FROM key_packages k WHERE k.intent_id=membership_intents.id)",
+    )
+    .bind(timestamp - 86_400)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    tx.commit().await?;
+
+    let checkpoint = sqlx::query("PRAGMA wal_checkpoint(PASSIVE)")
+        .fetch_one(pool)
+        .await?;
+    Ok(CleanupReport {
+        expired_key_packages,
+        expired_challenges,
+        expired_sessions,
+        consumed_welcomes,
+        application_events,
+        acknowledged_commits,
+        stale_intents,
+        wal_busy: checkpoint.get(0),
+        wal_log_pages: checkpoint.get(1),
+        wal_checkpointed_pages: checkpoint.get(2),
+    })
+}
+
+async fn metrics(State(state): State<AppState>) -> AppResult<Response> {
+    let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events")
+        .fetch_one(&state.pool)
+        .await
+        .map_err(internal)?;
+    let pending_welcomes: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM welcomes WHERE consumed_at IS NULL")
+            .fetch_one(&state.pool)
+            .await
+            .map_err(internal)?;
+    let available_key_packages: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM key_packages WHERE state='available' AND expires_at>?",
+    )
+    .bind(now())
+    .fetch_one(&state.pool)
+    .await
+    .map_err(internal)?;
+    let offline_devices: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM devices WHERE status='active' AND last_seen_at<?")
+            .bind(now() - 30 * 86_400)
+            .fetch_one(&state.pool)
+            .await
+            .map_err(internal)?;
+    let database_bytes: i64 = sqlx::query_scalar::<_, i64>("PRAGMA page_count")
+        .fetch_one(&state.pool)
+        .await
+        .map_err(internal)?
+        * sqlx::query_scalar::<_, i64>("PRAGMA page_size")
+            .fetch_one(&state.pool)
+            .await
+            .map_err(internal)?;
+    let metrics = &state.metrics;
+    let body = format!(
+        concat!(
+            "# TYPE dodomls_http_requests_total counter\n",
+            "dodomls_http_requests_total {}\n",
+            "# TYPE dodomls_http_responses_total counter\n",
+            "dodomls_http_responses_total{{class=\"2xx\"}} {}\n",
+            "dodomls_http_responses_total{{class=\"4xx\"}} {}\n",
+            "dodomls_http_responses_total{{class=\"5xx\"}} {}\n",
+            "# TYPE dodomls_http_requests_in_flight gauge\n",
+            "dodomls_http_requests_in_flight {}\n",
+            "# TYPE dodomls_rate_limited_total counter\n",
+            "dodomls_rate_limited_total {}\n",
+            "# TYPE dodomls_maintenance_runs_total counter\n",
+            "dodomls_maintenance_runs_total {}\n",
+            "dodomls_maintenance_failures_total {}\n",
+            "dodomls_maintenance_rows_deleted_total {}\n",
+            "dodomls_maintenance_last_success_timestamp_seconds {}\n",
+            "dodomls_sqlite_wal_busy {}\n",
+            "dodomls_sqlite_wal_log_pages {}\n",
+            "dodomls_sqlite_wal_checkpointed_pages {}\n",
+            "# TYPE dodomls_events gauge\n",
+            "dodomls_events {}\n",
+            "dodomls_pending_welcomes {}\n",
+            "dodomls_available_key_packages {}\n",
+            "dodomls_offline_devices {}\n",
+            "dodomls_database_bytes {}\n",
+            "dodomls_database_pool_connections {}\n",
+            "dodomls_database_pool_idle_connections {}\n"
+        ),
+        metrics.requests_total.load(Ordering::Relaxed),
+        metrics.responses_2xx.load(Ordering::Relaxed),
+        metrics.responses_4xx.load(Ordering::Relaxed),
+        metrics.responses_5xx.load(Ordering::Relaxed),
+        metrics.requests_in_flight.load(Ordering::Relaxed),
+        metrics.rate_limited_total.load(Ordering::Relaxed),
+        metrics.maintenance_runs_total.load(Ordering::Relaxed),
+        metrics.maintenance_failures_total.load(Ordering::Relaxed),
+        metrics.maintenance_rows_total.load(Ordering::Relaxed),
+        metrics.last_maintenance_timestamp.load(Ordering::Relaxed),
+        metrics.wal_busy.load(Ordering::Relaxed),
+        metrics.wal_log_pages.load(Ordering::Relaxed),
+        metrics.wal_checkpointed_pages.load(Ordering::Relaxed),
+        events,
+        pending_welcomes,
+        available_key_packages,
+        offline_devices,
+        database_bytes,
+        state.pool.size(),
+        state.pool.num_idle(),
+    );
+    Ok((
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
+        .into_response())
+}
+
+async fn key_package_inventory(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> AppResult<Json<KeyPackageInventory>> {
+    let auth = authenticate(&state, &headers).await?;
+    cleanup_expired_key_packages(&state.pool)
+        .await
+        .map_err(internal)?;
+    let timestamp = now();
+    let expiring_before = timestamp + 7 * 86400;
+    let row = sqlx::query(
+        "SELECT COUNT(*) AS available,COALESCE(SUM(CASE WHEN expires_at>? THEN 1 ELSE 0 END),0) AS usable,COALESCE(SUM(CASE WHEN expires_at<=? THEN 1 ELSE 0 END),0) AS expiring_soon,MIN(expires_at) AS earliest_expires_at FROM key_packages WHERE device_id=? AND state='available' AND expires_at>?",
+    )
+    .bind(expiring_before)
+    .bind(expiring_before)
+    .bind(&auth.device_id)
+    .bind(timestamp)
+    .fetch_one(&state.pool)
+    .await
+    .map_err(internal)?;
+    Ok(Json(KeyPackageInventory {
+        available: row.get("available"),
+        usable: row.get("usable"),
+        expiring_soon: row.get("expiring_soon"),
+        earliest_expires_at: row.get("earliest_expires_at"),
+    }))
 }
 
 async fn upload_key_packages(
@@ -491,6 +993,9 @@ async fn upload_key_packages(
     Json(req): Json<UploadKeyPackagesRequest>,
 ) -> AppResult<StatusCode> {
     let auth = authenticate(&state, &headers).await?;
+    cleanup_expired_key_packages(&state.pool)
+        .await
+        .map_err(internal)?;
     if req.packages.is_empty() || req.packages.len() > 100 {
         return Err(AppError::Invalid("package count must be 1..100".into()));
     }
@@ -559,6 +1064,9 @@ async fn claim_key_packages(
     Json(req): Json<ClaimKeyPackagesRequest>,
 ) -> AppResult<Json<Vec<ClaimedKeyPackage>>> {
     authenticate(&state, &headers).await?;
+    cleanup_expired_key_packages(&state.pool)
+        .await
+        .map_err(internal)?;
     if req.account_ids.is_empty() || req.account_ids.len() > 500 {
         return Err(AppError::Invalid("account_ids count is invalid".into()));
     }
@@ -653,6 +1161,33 @@ async fn conversation_state(
         next_group_seq: row.get("next_group_seq"),
         role: row.get("role"),
     }))
+}
+
+async fn list_members(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> AppResult<Json<Vec<ConversationMemberView>>> {
+    let auth = authenticate(&state, &headers).await?;
+    let allowed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM conversation_roles r JOIN conversation_device_intervals i ON i.conversation_id=r.conversation_id WHERE r.conversation_id=? AND r.account_id=? AND r.state='active' AND i.device_id=? AND i.left_seq IS NULL")
+        .bind(&id).bind(&auth.account_id).bind(&auth.device_id)
+        .fetch_one(&state.pool).await.map_err(internal)?;
+    if allowed != 1 {
+        return Err(AppError::NotFound);
+    }
+    let members = sqlx::query_as::<_, ConversationMemberView>("SELECT d.account_id,i.device_id,d.name AS device_name,d.status AS device_status,r.role,i.leaf_index,i.joined_seq FROM conversation_device_intervals i JOIN devices d ON d.id=i.device_id JOIN conversation_roles r ON r.conversation_id=i.conversation_id AND r.account_id=d.account_id WHERE i.conversation_id=? AND i.left_seq IS NULL ORDER BY i.leaf_index")
+        .bind(id).fetch_all(&state.pool).await.map_err(internal)?;
+    Ok(Json(members))
+}
+
+async fn list_membership_removal_requests(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> AppResult<Json<Vec<MembershipRemovalRequestView>>> {
+    let auth = authenticate(&state, &headers).await?;
+    let requests = sqlx::query_as::<_, MembershipRemovalRequestView>("SELECT q.id,q.conversation_id,d.account_id AS target_account_id,q.target_device_id,d.name AS target_device_name,q.reason,q.created_at FROM membership_removal_requests q JOIN devices d ON d.id=q.target_device_id JOIN conversation_roles r ON r.conversation_id=q.conversation_id JOIN conversation_device_intervals actor ON actor.conversation_id=q.conversation_id AND actor.device_id=? AND actor.left_seq IS NULL WHERE q.state='pending' AND r.account_id=? AND r.role='owner' AND r.state='active' ORDER BY q.created_at,q.id")
+        .bind(&auth.device_id).bind(&auth.account_id).fetch_all(&state.pool).await.map_err(internal)?;
+    Ok(Json(requests))
 }
 
 fn validate_delta(delta: &MembershipDelta, actor: &str) -> AppResult<()> {
@@ -869,12 +1404,26 @@ async fn submit_commit(
         .fetch_one(&mut *tx).await.map_err(internal)?;
     let server_seq: i64 = inserted.get("server_seq");
     for device_id in &delta.remove_device_ids {
+        let removed_account_id: String =
+            sqlx::query_scalar("SELECT account_id FROM devices WHERE id=?")
+                .bind(device_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(internal)?;
         let changed = sqlx::query("UPDATE conversation_device_intervals SET left_seq=? WHERE conversation_id=? AND device_id=? AND left_seq IS NULL")
             .bind(group_seq).bind(&id).bind(device_id).execute(&mut *tx).await.map_err(internal)?;
         if changed.rows_affected() != 1 {
             return Err(AppError::Conflict(
                 "membership changed while committing".into(),
             ));
+        }
+        sqlx::query("UPDATE membership_removal_requests SET state='completed',completed_at=? WHERE conversation_id=? AND target_device_id=? AND state='pending'")
+            .bind(now()).bind(&id).bind(device_id).execute(&mut *tx).await.map_err(internal)?;
+        let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM conversation_device_intervals i JOIN devices d ON d.id=i.device_id WHERE i.conversation_id=? AND d.account_id=? AND i.left_seq IS NULL")
+            .bind(&id).bind(&removed_account_id).fetch_one(&mut *tx).await.map_err(internal)?;
+        if remaining == 0 {
+            sqlx::query("UPDATE conversation_roles SET state='removed' WHERE conversation_id=? AND account_id=? AND role<>'owner'")
+                .bind(&id).bind(removed_account_id).execute(&mut *tx).await.map_err(internal)?;
         }
     }
     for (device_id, leaf_index) in &additions {
@@ -1019,7 +1568,7 @@ async fn list_events(
     let auth = authenticate(&state, &headers).await?;
     let after = query.after.unwrap_or(0).max(0);
     let limit = query.limit.unwrap_or(100).clamp(1, 500);
-    let rows = sqlx::query("SELECT DISTINCT e.server_seq,e.event_id,e.conversation_id,e.group_seq,e.epoch,e.kind,e.sender_device_id,e.client_message_id,e.mls_blob,e.created_at FROM events e JOIN conversation_device_intervals i ON i.conversation_id=e.conversation_id AND i.device_id=? WHERE e.server_seq>? AND e.group_seq>=i.joined_seq AND (i.left_seq IS NULL OR e.group_seq<=i.left_seq) ORDER BY e.server_seq LIMIT ?")
+    let rows = sqlx::query("SELECT DISTINCT e.server_seq,e.event_id,e.conversation_id,e.group_seq,e.epoch,e.kind,e.sender_device_id,sender.account_id AS sender_account_id,sender.name AS sender_device_name,e.client_message_id,e.mls_blob,e.created_at FROM events e JOIN devices sender ON sender.id=e.sender_device_id JOIN conversation_device_intervals i ON i.conversation_id=e.conversation_id AND i.device_id=? WHERE e.server_seq>? AND e.group_seq>=i.joined_seq AND (i.left_seq IS NULL OR e.group_seq<=i.left_seq) ORDER BY e.server_seq LIMIT ?")
         .bind(auth.device_id).bind(after).bind(limit).fetch_all(&state.pool).await.map_err(internal)?;
     let events: Vec<EventView> = rows
         .into_iter()
@@ -1031,6 +1580,8 @@ async fn list_events(
             epoch: row.get("epoch"),
             kind: row.get("kind"),
             sender_device_id: row.get("sender_device_id"),
+            sender_account_id: row.get("sender_account_id"),
+            sender_device_name: row.get("sender_device_name"),
             client_message_id: row.get("client_message_id"),
             mls_blob: STANDARD.encode(row.get::<Vec<u8>, _>("mls_blob")),
             created_at: row.get("created_at"),
@@ -1134,6 +1685,10 @@ mod tests {
             account_pepper: Arc::from(b"test-only-pepper-that-is-at-least-32-bytes".as_slice()),
             notifications,
             mls_provider: Arc::new(OpenMlsRustCrypto::default()),
+            rate_limiter: Arc::default(),
+            metrics: Arc::default(),
+            account_rate_limit_per_minute: 10_000,
+            trusted_proxy_ips: Arc::default(),
         }
     }
 
@@ -1306,6 +1861,231 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(stored, 1);
+        let Json(inventory) = key_package_inventory(State(state.clone()), bob.headers.clone())
+            .await
+            .unwrap();
+        assert_eq!(inventory.available, 1);
+        assert_eq!(inventory.usable, 0);
+        assert_eq!(inventory.expiring_soon, 1);
+        assert!(inventory.earliest_expires_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn expired_key_packages_are_deleted_and_pending_intents_expire() {
+        let state = test_state().await;
+        let bob = register(&state, "Bob").await;
+        let expired_intent = Uuid::new_v4().to_string();
+        let active_intent = Uuid::new_v4().to_string();
+        let conversation_id = Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO conversations(id,kind,creator_device_id,created_at) VALUES (?,'direct',?,?)")
+            .bind(&conversation_id)
+            .bind(&bob.device_id)
+            .bind(now())
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO membership_intents(id,conversation_id,expected_epoch,actor_device_id,delta_json,state,expires_at,created_at) VALUES (?,?,0,?,'{}','pending',?,?)")
+            .bind(&expired_intent)
+            .bind(&conversation_id)
+            .bind(&bob.device_id)
+            .bind(now() - 1)
+            .bind(now() - 600)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO membership_intents(id,conversation_id,expected_epoch,actor_device_id,delta_json,state,expires_at,created_at) VALUES (?,?,0,?,'{}','pending',?,?)")
+            .bind(&active_intent)
+            .bind(&conversation_id)
+            .bind(&bob.device_id)
+            .bind(now() + 600)
+            .bind(now())
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        for (state_name, expiry, intent_id) in [
+            ("available", now() - 1, None),
+            ("available", now() + 86400, None),
+            ("claimed", now() + 86400, Some(expired_intent.as_str())),
+            ("claimed", now() - 1, Some(active_intent.as_str())),
+        ] {
+            sqlx::query("INSERT INTO key_packages(id,device_id,cipher_suite,ref_hash,blob,state,expires_at,intent_id,created_at) VALUES (?,?,1,?,X'01',?,?,?,?)")
+                .bind(Uuid::new_v4().to_string())
+                .bind(&bob.device_id)
+                .bind(Uuid::new_v4().to_string())
+                .bind(state_name)
+                .bind(expiry)
+                .bind(intent_id)
+                .bind(now())
+                .execute(&state.pool)
+                .await
+                .unwrap();
+        }
+        let deleted = cleanup_expired_key_packages(&state.pool).await.unwrap();
+        assert_eq!(deleted, 2);
+        let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM key_packages")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(remaining, 2);
+        let intent_state: String =
+            sqlx::query_scalar("SELECT state FROM membership_intents WHERE id=?")
+                .bind(expired_intent)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(intent_state, "expired");
+    }
+
+    #[test]
+    fn fixed_window_rate_limiter_enforces_independent_buckets() {
+        let limiter = RateLimiter::default();
+        assert!(limiter.check("ip:one".into(), 2, 60));
+        assert!(limiter.check("ip:one".into(), 2, 60));
+        assert!(!limiter.check("ip:one".into(), 2, 60));
+        assert!(limiter.check("ip:two".into(), 2, 60));
+        assert!(limiter.check("disabled".into(), 0, 60));
+    }
+
+    #[tokio::test]
+    async fn maintenance_applies_retention_and_ack_rules() {
+        let state = test_state().await;
+        let device = register(&state, "Maintenance device").await;
+        let Json(conversation) = create_conversation(
+            State(state.clone()),
+            device.headers.clone(),
+            Json(CreateConversationRequest {
+                kind: ConversationKind::Group,
+            }),
+        )
+        .await
+        .unwrap();
+        let old = now() - 40 * 86_400;
+        sqlx::query(
+            "INSERT INTO auth_challenges(id,account_id,challenge,expires_at) VALUES (?,?,?,?)",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(&device.account_id)
+        .bind([7_u8; 32].as_slice())
+        .bind(old)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO sessions(id,device_id,access_token_hash,refresh_token_hash,access_expires_at,refresh_expires_at,created_at) VALUES (?,?,?,?,?,?,?)")
+            .bind(Uuid::new_v4().to_string())
+            .bind(&device.device_id)
+            .bind([8_u8; 32].as_slice())
+            .bind([9_u8; 32].as_slice())
+            .bind(old)
+            .bind(old)
+            .bind(old)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO membership_intents(id,conversation_id,expected_epoch,actor_device_id,delta_json,state,expires_at,created_at) VALUES (?,?,0,?,'{}','expired',?,?)")
+            .bind(Uuid::new_v4().to_string())
+            .bind(&conversation.id)
+            .bind(&device.device_id)
+            .bind(old)
+            .bind(old)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO events(event_id,conversation_id,group_seq,epoch,kind,sender_device_id,client_message_id,mls_blob,created_at) VALUES (?,?,1,0,'application',?,? ,X'01',?)")
+            .bind(Uuid::new_v4().to_string())
+            .bind(&conversation.id)
+            .bind(&device.device_id)
+            .bind(Uuid::new_v4().to_string())
+            .bind(old)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let commit_id = Uuid::new_v4().to_string();
+        let commit_seq: i64 = sqlx::query("INSERT INTO events(event_id,conversation_id,group_seq,epoch,kind,sender_device_id,mls_blob,created_at) VALUES (?,?,2,0,'commit',?,X'02',?) RETURNING server_seq")
+            .bind(&commit_id)
+            .bind(&conversation.id)
+            .bind(&device.device_id)
+            .bind(old)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap()
+            .get("server_seq");
+        sqlx::query("INSERT INTO welcomes(id,target_device_id,conversation_id,event_id,welcome_blob,created_at,consumed_at) VALUES (?,?,?,?,X'03',?,?)")
+            .bind(Uuid::new_v4().to_string())
+            .bind(&device.device_id)
+            .bind(&conversation.id)
+            .bind(&commit_id)
+            .bind(old)
+            .bind(old)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE device_global_cursors SET server_seq=?,updated_at=? WHERE device_id=?")
+            .bind(commit_seq)
+            .bind(now())
+            .bind(&device.device_id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        let report = run_maintenance(
+            &state.pool,
+            RetentionPolicy {
+                message_seconds: 30 * 86_400,
+                welcome_seconds: 86_400,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.expired_challenges, 1);
+        assert_eq!(report.expired_sessions, 1);
+        assert_eq!(report.consumed_welcomes, 1);
+        assert_eq!(report.application_events, 1);
+        assert_eq!(report.acknowledged_commits, 1);
+        assert_eq!(report.stale_intents, 1);
+    }
+
+    #[tokio::test]
+    async fn revoked_device_creates_an_owner_removal_request() {
+        let state = test_state().await;
+        let owner = register(&state, "Owner").await;
+        let Json(conversation) = create_conversation(
+            State(state.clone()),
+            owner.headers.clone(),
+            Json(CreateConversationRequest {
+                kind: ConversationKind::Group,
+            }),
+        )
+        .await
+        .unwrap();
+        let sibling = Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO devices(id,account_id,name,auth_public_key,status,created_at,last_seen_at) VALUES (?,?,?,?,'active',?,?)")
+            .bind(&sibling).bind(&owner.account_id).bind("Old phone").bind([9_u8; 32].as_slice()).bind(now()).bind(now())
+            .execute(&state.pool).await.unwrap();
+        sqlx::query("INSERT INTO conversation_device_intervals(conversation_id,device_id,joined_seq,leaf_index) VALUES (?,?,0,1)")
+            .bind(&conversation.id).bind(&sibling).execute(&state.pool).await.unwrap();
+
+        revoke_device(
+            State(state.clone()),
+            owner.headers.clone(),
+            Path(sibling.clone()),
+        )
+        .await
+        .unwrap();
+
+        let Json(requests) =
+            list_membership_removal_requests(State(state.clone()), owner.headers.clone())
+                .await
+                .unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].conversation_id, conversation.id);
+        assert_eq!(requests[0].target_device_id, sibling);
+        assert_eq!(requests[0].reason, "device_revoked");
+        let Json(members) = list_members(State(state), owner.headers, Path(conversation.id))
+            .await
+            .unwrap();
+        assert_eq!(members.len(), 2);
+        assert_eq!(members[1].device_status, "revoked");
+        assert_eq!(members[1].leaf_index, 1);
     }
 
     #[tokio::test]
@@ -1453,6 +2233,8 @@ mod tests {
         assert_eq!(bob_events.events.len(), 2);
         assert_eq!(bob_events.events[0].kind, "commit");
         assert_eq!(bob_events.events[1].kind, "application");
+        assert_eq!(bob_events.events[1].sender_account_id, alice.account_id);
+        assert_eq!(bob_events.events[1].sender_device_name, "Alice laptop");
         let Json(welcomes) = list_welcomes(State(state.clone()), bob.headers.clone())
             .await
             .unwrap();
